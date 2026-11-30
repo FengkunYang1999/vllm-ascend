@@ -374,3 +374,201 @@ def test_flashmla_writer_workspace_preserves_addresses_and_rejects_overflow(page
     assert writer[0].data_ptr() == buffers[0].data_ptr()
     with pytest.raises(RuntimeError, match="scheduled token rows"):
         impl._prolog_v3_writer_workspace(161, views, torch.arange(161))
+
+
+@pytest.mark.parametrize("case", ["modelslim", "compressed-tensors", "zero-point", "disabled"])
+def test_build_prolog_v3_static_bias_through_token_preparation(case, monkeypatch):
+    static = "vllm_ascend/quantization/methods/w8a8/w8a8_static.py"
+    npu = SimpleNamespace(
+        npu_format_cast=lambda tensor, _: tensor,
+        npu_quant_matmul=Mock(
+            side_effect=lambda x, weight, scale, *, bias, output_dtype: ((x.int() @ weight.int() + bias) * scale).to(
+                output_dtype
+            )
+        ),
+        npu_dynamic_quant=Mock(side_effect=lambda x: (x.to(torch.int8), torch.full((len(x),), 2.0))),
+    )
+    scope = dict(
+        torch=torch,
+        torch_npu=npu,
+        PreparedLinearInput=type("PreparedLinearInput", (), {}),
+        COMPRESSED_TENSORS_METHOD="compressed-tensors",
+        ACL_FORMAT_FRACTAL_ND=2,
+        ACL_FORMAT_FRACTAL_NZ=29,
+        AscendW8A8DynamicLinearMethod=object(),
+        AscendW8A8MXFP8DynamicLinearMethod=object(),
+    )
+    scope["pack_prolog_bias"] = load("vllm_ascend/attention/mla_prolog_bias.py", "pack_prolog_bias", scope)
+    scheme = type(
+        "StaticW8A8",
+        (),
+        {name: load(static, name, scope, "AscendW8A8LinearMethod") for name in ("get_accumulator_bias", "apply")},
+    )
+    scope["AscendW8A8LinearMethod"] = scheme
+    method = scheme()
+    method.quant_method = "compressed-tensors" if case == "compressed-tensors" else "modelslim"
+    quantize = Mock(
+        side_effect=lambda x, scale, reciprocal, offset: (x * reciprocal + offset)
+        .round()
+        .clamp(-128, 127)
+        .to(torch.int8)
+    )
+    monkeypatch.setattr(torch.ops.vllm, "quantize", quantize, raising=False)
+
+    weight = torch.zeros(1024, 2, dtype=torch.int8)
+    weight[:2] = torch.tensor([[3, 1], [-1, 4]])
+    layer = SimpleNamespace(
+        input_size=1024,
+        weight=weight,
+        weight_scale=torch.tensor([0.5, 0.75]),
+        deq_scale=torch.tensor([0.25, 0.375]),
+        quant_method=SimpleNamespace(quant_method=method),
+        skip_bias_add=False,
+        tp_rank=1,
+        bias=torch.tensor([-15, 32], dtype=torch.int32),
+        params_dtype=torch.float32,
+        quant_bias=torch.tensor([2 if case == "zero-point" else 202, 5], dtype=torch.int32),
+        aclnn_input_scale=torch.tensor([0.5]),
+        aclnn_input_scale_reciprocal=torch.tensor([2.0]),
+        aclnn_input_offset=torch.tensor([-1.0]),
+    )
+    impl = SimpleNamespace(
+        fused_qkv_a_proj=layer,
+        q_proj=SimpleNamespace(weight=torch.ones(1, 2, dtype=torch.int8), weight_scale=torch.tensor([3.0, 4.0])),
+        q_lora_rank=1,
+        _fused_qkv_a_kv_end=None,
+        dtype=torch.float32,
+        mlapo_W_UK_T=torch.zeros(1),
+        q_a_layernorm=object(),
+        kv_a_layernorm=object(),
+        enable_mla_prolog_v3_bias_folding=case != "disabled",
+    )
+    for name in ("_get_context_prolog_quant_method", "_copy_prolog_v3_weights"):
+        setattr(impl, name, load(MLA, name, scope, "AscendMLAImpl"))
+    for name in (
+        "_prepare_prolog_v3_weights",
+        "_build_prolog_v3_weights",
+        "_prolog_v3_affine_input_weights",
+        "_prepare_prolog_v3_token",
+        "_refresh_prolog_v3_weights",
+    ):
+        setattr(impl, name, MethodType(load(MLA, name, scope, "AscendMLAImpl"), impl))
+    x = torch.zeros(2, 1024)
+    x[1, :2] = torch.tensor([1.5, -2.0])
+    token, branch, prepared = impl._prepare_prolog_v3_token(x)
+    torch.testing.assert_close(branch["dequant_scale_w_uq_qr"], impl.q_proj.weight_scale[None, :])
+    assert npu.npu_quant_matmul.call_count == int(case != "disabled")
+    if case in ("zero-point", "disabled"):
+        assert "input_bias_tail" not in prepared
+        assert quantize.call_count == int(case == "zero-point")
+        npu.npu_dynamic_quant.assert_called_once_with(x)
+        torch.testing.assert_close(token, x.to(torch.int8))
+        torch.testing.assert_close(branch["dequant_scale_w_dq"], layer.weight_scale[None, :1])
+        torch.testing.assert_close(branch["dequant_scale_w_dkv_kr"], layer.weight_scale[None, 1:])
+        return
+
+    # Fused A uses logical rank zero on every TP rank. Native ModelSlim
+    # selects quant_bias; compressed-tensors selects the explicit linear bias.
+    bias = layer.bias if case == "compressed-tensors" else layer.quant_bias
+    assert npu.npu_quant_matmul.call_args.kwargs["bias"] is bias
+    npu.npu_dynamic_quant.assert_not_called()
+
+    def check_projection(token, branch, prepared):
+        torch.testing.assert_close(branch["dequant_scale_w_dq"], layer.deq_scale[None, :1])
+        torch.testing.assert_close(branch["dequant_scale_w_dkv_kr"], layer.deq_scale[None, 1:])
+        torch.testing.assert_close(branch["dequant_scale_w_uq_qr"], impl.q_proj.weight_scale[None, :])
+        torch.testing.assert_close(branch["dequant_scale_x"], torch.ones(2, 1))
+        expected_x = (x * layer.aclnn_input_scale_reciprocal + layer.aclnn_input_offset).round().int()
+        packed = torch.cat((prepared["weight_dq"], prepared["weight_dkv_kr"]), dim=1)
+        torch.testing.assert_close(token.int() @ packed.int(), expected_x @ layer.weight.int() + bias)
+
+    check_projection(token, branch, prepared)
+    addresses = {key: val.data_ptr() for key, val in prepared.items() if isinstance(val, torch.Tensor)}
+    bias.mul_(-2)
+    layer.deq_scale.mul_(2)
+    layer.aclnn_input_scale.mul_(2)
+    layer.aclnn_input_scale_reciprocal.div_(2)
+    layer.aclnn_input_offset.fill_(2)
+    impl._refresh_prolog_v3_weights()
+    token, branch, refreshed = impl._prepare_prolog_v3_token(x)
+    assert refreshed is prepared
+    assert {key: refreshed[key].data_ptr() for key in addresses} == addresses
+    torch.testing.assert_close(refreshed["input_scale"], layer.aclnn_input_scale)
+    check_projection(token, branch, refreshed)
+
+
+@pytest.mark.parametrize(
+    "method,with_bias_tail,already_quantized",
+    [("static", True, False), ("static", True, True), ("static", False, False), ("dynamic", False, False)],
+)
+def test_prolog_v3_passes_affine_or_dynamic_input_to_operator(method, with_bias_tail, already_quantized, monkeypatch):
+    static, dynamic = object(), object()
+    weights = dict.fromkeys(("weight_dq", "weight_uq_qr", "weight_uk", "weight_dkv_kr"), object())
+    weights.update(
+        quant_type=static if method == "static" else dynamic,
+        dequant_scale_w_dq=torch.tensor([[0.5, 0.25]]),
+        dequant_scale_w_dkv_kr=torch.tensor([[0.125]]),
+        dequant_scale_w_uq_qr=torch.tensor([[0.75]]),
+    )
+    if with_bias_tail:
+        weights.update(
+            input_bias_tail=torch.tensor([[127, 1, 0]], dtype=torch.int8),
+            input_scale=torch.tensor([0.25, 0.25]),
+            input_scale_reciprocal=torch.tensor([4.0, 4.0]),
+            input_offset=torch.tensor([-1.0, -1.0]),
+        )
+
+    native_x = torch.tensor([[-128, 1], [127, -3]], dtype=torch.int8)
+    dynamic_x = torch.tensor([[-127, 5], [41, -127]], dtype=torch.int8)
+    dynamic_scale = torch.tensor([0.25, 2.0])
+    hidden = native_x if already_quantized else torch.tensor([[-1.5, 0.25], [2.0, -0.5]], dtype=torch.bfloat16)
+    original_hidden = hidden.clone()
+    quantize = Mock(return_value=native_x)
+    monkeypatch.setattr(torch.ops.vllm, "quantize", quantize, raising=False)
+    npu = SimpleNamespace(npu_dynamic_quant=Mock(return_value=(dynamic_x, dynamic_scale)), npu_mla_prolog_v3=Mock())
+    scope = {
+        "torch": torch,
+        "torch_npu": npu,
+        "AscendW8A8LinearMethod": static,
+        "AscendW8A8DynamicLinearMethod": dynamic,
+    }
+    norm = SimpleNamespace(weight=torch.ones(1), variance_epsilon=1e-6)
+    cache = (torch.empty(1, 128, 1, 512), torch.empty(1, 128, 1, 64))
+    slots = torch.tensor([3, 2])
+    impl = SimpleNamespace(
+        fa_quant_layer=False,
+        q_a_layernorm=norm,
+        kv_a_layernorm=norm,
+        _prepare_prolog_v3_weights=lambda: weights,
+        _flatten_prolog_rope_table=lambda table, _: table,
+        _prolog_v3_writer_workspace=lambda *_: (cache, slots, False),
+    )
+    impl._prepare_prolog_v3_token = MethodType(load(MLA, "_prepare_prolog_v3_token", scope, "AscendMLAImpl"), impl)
+    run = load(MLA, "_run_prolog_v3", scope, "AscendMLAImpl")
+    rope = torch.zeros(2, 64)
+    assert run(impl, hidden, rope, rope, cache, slots, quantize_query=False) is npu.npu_mla_prolog_v3.return_value
+
+    npu.npu_mla_prolog_v3.assert_called_once()
+    passed = npu.npu_mla_prolog_v3.call_args.kwargs
+    if with_bias_tail:
+        npu.npu_dynamic_quant.assert_not_called()
+        if already_quantized:
+            quantize.assert_not_called()
+        else:
+            quantize.assert_called_once_with(
+                hidden, weights["input_scale"], weights["input_scale_reciprocal"], weights["input_offset"]
+            )
+        expected_x = torch.tensor([[-128, 1, 127, 1, 0], [127, -3, 127, 1, 0]], dtype=torch.int8)
+        expected_scale = torch.ones(2, 1, dtype=torch.float32)
+    else:
+        quantize.assert_not_called()
+        npu.npu_dynamic_quant.assert_called_once_with(hidden)
+        expected_x = dynamic_x
+        expected_scale = dynamic_scale[:, None]
+
+    torch.testing.assert_close(hidden, original_hidden)
+    torch.testing.assert_close(passed["token_x"], expected_x)
+    torch.testing.assert_close(passed["dequant_scale_x"], expected_scale)
+    for name in ("dequant_scale_w_dq", "dequant_scale_w_dkv_kr", "dequant_scale_w_uq_qr"):
+        assert passed[name] is weights[name]
+    assert passed["weight_quant_mode"] == 2

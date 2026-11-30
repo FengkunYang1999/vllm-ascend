@@ -101,6 +101,14 @@ class AscendW8A8LinearMethod(AscendLinearScheme):
         )
         return PreparedLinearInput(quantized_x, None, x.dtype)
 
+    def get_accumulator_bias(
+        self, layer: torch.nn.Module, bias: torch.Tensor | None, tp_rank: int | None = 0
+    ) -> torch.Tensor | None:
+        """Return the additive bias consumed by the native INT32 matmul."""
+        if self.quant_method == COMPRESSED_TENSORS_METHOD:
+            return bias
+        return layer.quant_bias if tp_rank == 0 else None
+
     def apply(
         self,
         layer: torch.nn.Module,
@@ -119,16 +127,11 @@ class AscendW8A8LinearMethod(AscendLinearScheme):
                 layer.aclnn_input_offset,
             )
 
-        quant_bias = layer.quant_bias if tp_rank == 0 else None
-
-        if self.quant_method == COMPRESSED_TENSORS_METHOD:
-            quant_bias = bias
-
         output = torch_npu.npu_quant_matmul(
             x,
             layer.weight,
             layer.deq_scale,
-            bias=quant_bias,
+            bias=self.get_accumulator_bias(layer, bias, tp_rank),
             output_dtype=layer.params_dtype,
         )
         return output
