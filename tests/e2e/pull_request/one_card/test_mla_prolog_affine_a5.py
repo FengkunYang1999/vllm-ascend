@@ -71,9 +71,9 @@ def test_static_affine_projections_match_reference_lanes(a5_npu):
         rope_cos=angles.cos().to(dtype).npu(),
         cache_index=slots.npu(),
         dequant_scale_x=torch.ones(tokens, 1, dtype=torch.float32, device="npu"),
-        dequant_scale_w_dq=torch.full((1, q_rank), 1 / 256, device="npu"),
-        dequant_scale_w_dkv_kr=torch.full((1, kv_rank + rope_dim), 1 / 256, device="npu"),
-        dequant_scale_w_uq_qr=torch.full((1, heads * (q_dim + rope_dim)), 1 / 64, device="npu"),
+        dequant_scale_w_dq=torch.full((1, q_rank), 1 / 256, dtype=torch.float32, device="npu"),
+        dequant_scale_w_dkv_kr=torch.full((1, kv_rank + rope_dim), 1 / 256, dtype=torch.float32, device="npu"),
+        dequant_scale_w_uq_qr=torch.full((1, heads * (q_dim + rope_dim)), 1 / 64, dtype=torch.float32, device="npu"),
         rmsnorm_epsilon_cq=1e-5,
         rmsnorm_epsilon_ckv=1e-5,
         cache_mode="PA_BSND",
@@ -103,4 +103,5 @@ def test_static_affine_projections_match_reference_lanes(a5_npu):
     for cache in reference[2:]:
         assert cache[0, slots].flatten(1).any(dim=1).all()
     for observed, expected in zip(actual, reference):
+        assert observed.dtype == expected.dtype == dtype
         torch.testing.assert_close(observed.float(), expected.float(), rtol=0.01, atol=0.015625)
