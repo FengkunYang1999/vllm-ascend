@@ -1,0 +1,6 @@
+pr: 7
+entries:
+  - category: bugfix
+    text: >-
+      Ascend 950 deployments using MLA PrologV3 with compensated static W8A8 input projections can enable
+      `enable_mla_prolog_v3_bias_folding` in `--additional-config` to preserve the projection bias during generation.

@@ -45,6 +45,7 @@ from vllm_ascend.attention.flashmla import (
     get_flashmla_ops,
     split_flashmla_requests,
 )
+from vllm_ascend.attention.mla_prolog_bias import pack_prolog_bias
 from vllm_ascend.attention.utils import (
     ATTENTION_UPDATE_MAX_INPUTS,
     MLA_FLASH_SUPPORTED_Q_HEADS,
@@ -1059,6 +1060,7 @@ class AscendMLAImpl(MLAAttentionImpl):
 
         ascend_config = get_ascend_config()
         self.enable_kv_nz = ascend_config.enable_kv_nz
+        self.enable_mla_prolog_v3_bias_folding = getattr(ascend_config, "enable_mla_prolog_v3_bias_folding", False)
 
         self.ring_mla_mask_size = 512
 
@@ -2040,6 +2042,35 @@ class AscendMLAImpl(MLAAttentionImpl):
         self._prolog_v3_weights = prepared
         return prepared
 
+    def _prolog_v3_affine_input_weights(
+        self, quant_method, weight: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """Prepare the native static input quantizer and its affine A projection."""
+        layer = self.fused_qkv_a_proj
+        get_bias = getattr(quant_method, "get_accumulator_bias", None)
+        if get_bias is None:
+            return None
+        linear_bias = None if layer.skip_bias_add else layer.bias
+        bias = get_bias(layer, linear_bias)
+        if bias is None:
+            return None
+        if weight is None:
+            raise RuntimeError("PROLOG_V3 bias folding needs the original fused Q-A/KV-A projection weights.")
+        # A stored bias can cancel the activation zero point exactly. Keep that
+        # case on its original path. This scalar decision is made during weight
+        # preparation, before the graph captures the input layout.
+        if weight.device.type == "npu" and torch.npu.is_current_stream_capturing():
+            raise RuntimeError("Prepare PROLOG_V3 bias folding during warmup before graph capture.")
+        zero = weight.new_zeros((1, layer.input_size), dtype=self.dtype)
+        kv_end = self._fused_qkv_a_kv_end
+        if not (quant_method.apply(layer, zero, linear_bias)[..., :kv_end] != 0).any().item():
+            return None
+        if bias.dtype != torch.int32 or layer.deq_scale.dtype != torch.float32:
+            raise ValueError("PROLOG_V3 bias folding requires INT32 accumulator bias and FP32 dequant scales.")
+        weight = torch_npu.npu_format_cast(weight.detach(), ACL_FORMAT_FRACTAL_ND)
+        packed, tail = pack_prolog_bias(weight[:, :kv_end], bias[:kv_end], PROLOG_V3_SUPPORTED_INPUT_SIZES)
+        return packed, tail, layer.deq_scale[:kv_end]
+
     def _build_prolog_v3_weights(self) -> dict[str, Any]:
         """Build private PROLOG_V3 weights without changing native projections.
 
@@ -2078,7 +2109,10 @@ class AscendMLAImpl(MLAAttentionImpl):
             getattr(self, "weight_dkv_kr", None),
             getattr(self, "weight_uq_qr", None),
         )
-        if all(weight is not None for weight in existing_weights):
+        affine = None
+        if getattr(self, "enable_mla_prolog_v3_bias_folding", False):
+            affine = self._prolog_v3_affine_input_weights(quant_method, self.fused_qkv_a_proj.weight)
+        if affine is None and all(weight is not None for weight in existing_weights):
             prepared = {
                 "quant_type": quant_type,
                 "weight_dq": self.weight_dq,
@@ -2095,7 +2129,7 @@ class AscendMLAImpl(MLAAttentionImpl):
                 )
             return prepared
 
-        fused_weight = self.fused_qkv_a_proj.weight.data
+        fused_weight = affine[0] if affine is not None else self.fused_qkv_a_proj.weight.data
         weight_uq_qr = self.q_proj.weight.data
         weight_uk = self.mlapo_W_UK_T
         prolog_num_heads = getattr(self, "num_heads", weight_uk.shape[0])
@@ -2137,7 +2171,19 @@ class AscendMLAImpl(MLAAttentionImpl):
             # W8A8 and W8A8_DYNAMIC both keep per-channel scales as 1-D
             # tensors after weight processing. A5's FP8-attention capability
             # does not change this INT8 scheme's scale layout.
-            fused_scale = self.fused_qkv_a_proj.weight_scale.to(torch.float).unsqueeze(0)  # type: ignore[union-attr]
+            if affine is None:
+                fused_scale = self.fused_qkv_a_proj.weight_scale.to(torch.float).unsqueeze(0)  # type: ignore[union-attr]
+            else:
+                # The input row has unit dequant scale; each A column uses
+                # the complete native accumulator scale. Q-B keeps its scale.
+                _, input_bias_tail, input_deq_scale = affine
+                fused_scale = input_deq_scale.reshape(1, -1).clone()
+                prepared.update(
+                    input_bias_tail=input_bias_tail,
+                    input_scale=self.fused_qkv_a_proj.aclnn_input_scale.detach().clone(),
+                    input_scale_reciprocal=self.fused_qkv_a_proj.aclnn_input_scale_reciprocal.detach().clone(),
+                    input_offset=self.fused_qkv_a_proj.aclnn_input_offset.detach().clone(),
+                )
             uq_scale = self.q_proj.weight_scale.data.to(torch.float).unsqueeze(0)
             prepared.update(
                 dequant_scale_w_dq=fused_scale[..., : self.q_lora_rank],
@@ -2340,7 +2386,15 @@ class AscendMLAImpl(MLAAttentionImpl):
             "weight_quant_mode": 0,
         }
         if quant_type in (AscendW8A8LinearMethod, AscendW8A8DynamicLinearMethod):
-            token_x, dequant_scale_x = torch_npu.npu_dynamic_quant(token_x)
+            if (tail := weights.get("input_bias_tail")) is not None:
+                if token_x.dtype != torch.int8:
+                    token_x = torch.ops.vllm.quantize(
+                        token_x, weights["input_scale"], weights["input_scale_reciprocal"], weights["input_offset"]
+                    )
+                token_x = torch.cat((token_x, tail.expand(token_x.shape[0], -1)), dim=-1)
+                dequant_scale_x = torch.ones(token_x.shape[0], dtype=torch.float32, device=token_x.device)
+            else:
+                token_x, dequant_scale_x = torch_npu.npu_dynamic_quant(token_x)
             branch.update(
                 dequant_scale_x=dequant_scale_x.view(-1, 1),
                 dequant_scale_w_dq=weights["dequant_scale_w_dq"],
