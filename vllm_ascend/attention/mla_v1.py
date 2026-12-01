@@ -1524,12 +1524,6 @@ class AscendMLAImpl(MLAAttentionImpl):
             and cache_spec.dtype == torch.bfloat16
             and cache_spec.head_size == self.kv_lora_rank + self.qk_rope_head_dim
         ):
-            quant = self._get_context_prolog_quant_method(self.fused_qkv_a_proj)
-            if (
-                type(quant) is AscendW8A8LinearMethod
-                and not get_ascend_config().pcp_decode_prolog_dynamic_for_static_w8a8
-            ):
-                return
             self._prepare_prolog_v3_weights()
             if self._pcp_decode_workspace is None:
                 capacity = max(

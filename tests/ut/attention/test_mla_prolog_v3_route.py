@@ -307,6 +307,22 @@ def test_post_load_prepares_sliding_window_prolog_weights(monkeypatch):
     assert impl._prolog_v3_weights is not None
 
 
+def test_pcp_static_w8a8_prepares_decode_writer_without_additional_config(monkeypatch):
+    impl = _make_post_load_impl(monkeypatch)
+    impl.use_pcp = impl.is_pcp_decode_sharded = impl.support_fp8_attention = True
+    impl.use_dcp = impl.is_draft_model = False
+    impl._pcp_decode_workspace = None
+    impl.W_UV = torch.empty(1)
+    impl.vllm_config.compilation_config.cudagraph_capture_sizes = [8]
+    impl.vllm_config.parallel_config.prefill_context_parallel_size = 2
+    impl.vllm_config.parallel_config.decode_context_parallel_size = 1
+
+    impl._prepare_prolog_v3_weights_after_loading()
+
+    assert impl._prolog_v3_weights["quant_type"] is AscendW8A8LinearMethod
+    assert impl._pcp_decode_workspace is not None
+
+
 @pytest.mark.parametrize("free_source_weights", [False, True])
 def test_post_load_reuses_mlapo_projection_storage(monkeypatch, free_source_weights):
     impl = _make_post_load_impl(monkeypatch)
