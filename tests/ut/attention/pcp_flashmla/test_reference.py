@@ -109,7 +109,7 @@ def dense_oracle(data, req, prefix, idx):
     z, kp, q, qp, wk, wv = data
     end = prefix + idx + 1
     # Explicit K,V are per-head projections of only the globally visible tokens.
-    k = torch.einsum("td,hnd->thn", z[req][:end], wk)
+    k = torch.einsum("td,hnd->thn", z[req][:end], wk)  # codespell:ignore thn
     v = torch.einsum("td,hvd->thv", z[req][:end], wv)
     scores = torch.einsum("hn,thn->ht", q[req][idx], k)
     scores += torch.einsum("hp,tp->ht", qp[req][idx], kp[req][:end])
