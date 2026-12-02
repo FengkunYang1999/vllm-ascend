@@ -41,6 +41,7 @@ from vllm_ascend.ascend_config import (
     EplbConfig,
     FinegrainedTPConfig,
     KVPPConfig,
+    MlaConfig,
     QuantizedAllReduceConfig,
     RejectionSamplerConfig,
     RlConfig,
@@ -117,6 +118,29 @@ def test_config_modules_do_not_load_vllm_config():
         "assert 'vllm.config' not in sys.modules"
     )
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+class TestMlaConfig(TestBase):
+    def test_default_and_explicit_opt_in(self):
+        self.assertFalse(AscendConfig().mla_config.enable_pcp_flashmla)
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                config = AscendConfig(mla_config={"enable_pcp_flashmla": enabled})
+                self.assertIsInstance(config.mla_config, MlaConfig)
+                self.assertIs(config.mla_config.enable_pcp_flashmla, enabled)
+                self.assertEqual(
+                    dataclasses.asdict(config)["mla_config"],
+                    {"enable_pcp_flashmla": enabled},
+                )
+
+    def test_non_boolean_opt_in_is_rejected(self):
+        for value in ("true", "false", 0, 1, 0.0, 1.0, None, [], {}):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                AscendConfig(mla_config={"enable_pcp_flashmla": value})
+
+    def test_unknown_key_is_rejected(self):
+        with self.assertRaises(ValueError):
+            AscendConfig(mla_config={"enable_pcp_flash_mla": True})
 
 
 class TestRlConfig(TestBase):

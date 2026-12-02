@@ -332,7 +332,7 @@ class FlashMLAMetadataBuilder:
         self.buffers: dict[tuple, FlashMLADecode] = {}
         self.attn_mask = attn_mask
 
-    def _allocate(self, tokens: int, rows: int, columns: int, causal: bool) -> FlashMLADecode:
+    def _allocate(self, tokens: int, rows: int, columns: int, causal: bool, *, pcp: bool = False) -> FlashMLADecode:
         ints = {"dtype": torch.int32, "device": self.device}
         adapter = self.adapters[causal]
         cu = torch.zeros(rows + 1, **ints)
@@ -359,8 +359,8 @@ class FlashMLAMetadataBuilder:
             token_live=torch.zeros(tokens, dtype=torch.bool, device=self.device),
             live_boundaries=torch.zeros(tokens + 1, **ints),
             attn_mask=self.attn_mask if adapter.config.mask_mode == 3 else None,
-            cos=torch.empty(rope_shape, dtype=self.dtype, device=self.device) if self.use_rope else None,
-            sin=torch.empty(rope_shape, dtype=self.dtype, device=self.device) if self.use_rope else None,
+            cos=torch.empty(rope_shape, dtype=self.dtype, device=self.device) if self.use_rope and not pcp else None,
+            sin=torch.empty(rope_shape, dtype=self.dtype, device=self.device) if self.use_rope and not pcp else None,
         )
         if self.dcp_size > 1 and causal and self.use_spec_decode:
             # As in split DCP attention, each rank retains every current row.
@@ -391,20 +391,39 @@ class FlashMLAMetadataBuilder:
         return flash
 
     def build(
-        self, common, num_decodes: int, num_decode_tokens: int, has_prefill: bool, *, retain_for_graph: bool = False
+        self,
+        common,
+        num_decodes: int,
+        num_decode_tokens: int,
+        has_prefill: bool,
+        *,
+        retain_for_graph: bool = False,
+        pcp_rank: int | None = None,
+        pcp_size: int = 1,
     ) -> FlashMLADecode:
         # Mixed batches run outside FULL graph. Do not retain every prefill
         # shape. Retain only explicitly captured decode capacities: retaining
         # every eager token count grows total query storage quadratically.
         # Replay (and eager with that capacity) reuses the captured addresses.
-        tokens = num_decode_tokens if has_prefill else max(common.num_actual_tokens, common.num_input_tokens)
-        rows = num_decodes + 1 if has_prefill else max(num_decodes, min(tokens, self.max_num_reqs)) + 1
+        # PCP passes one row per live local fragment (decode AND prefill).
+        # Query storage is compact; KV publication still covers the padded span.
+        pcp = pcp_rank is not None
+        if pcp and (self.dcp_size != 1 or not 0 <= pcp_rank < pcp_size or pcp_size <= 1 or retain_for_graph):
+            raise ValueError("PCP FlashMLA requires eager, PCP>1 and DCP=1")
+        if pcp and (not common.causal or num_decode_tokens <= 0 or num_decodes <= 0):
+            raise ValueError("PCP FlashMLA requires at least one live causal fragment")
+        tokens = num_decode_tokens if has_prefill or pcp else max(common.num_actual_tokens, common.num_input_tokens)
+        rows = (
+            num_decodes
+            if pcp
+            else (num_decodes + 1 if has_prefill else max(num_decodes, min(tokens, self.max_num_reqs)) + 1)
+        )
         columns = common.block_table_tensor.shape[1]
         key = tokens, rows, columns, common.causal
-        if has_prefill:
+        if has_prefill or pcp:
             if retain_for_graph:
                 raise ValueError("FlashMLA graph buffers require a decode-only batch")
-            flash = self._allocate(tokens, rows, columns, common.causal)
+            flash = self._allocate(tokens, rows, columns, common.causal, pcp=pcp)
         else:
             cached_flash = self.buffers.get(key)
             if cached_flash is None:
@@ -439,7 +458,14 @@ class FlashMLAMetadataBuilder:
             flash.block_table.zero_()
             flash.block_table[:num_decodes].copy_(common.block_table_tensor[:num_decodes])
             flash.slots.fill_(-1)
-            slots = common.slot_mapping[:num_decode_tokens]
+            if pcp:
+                # PCP supplies a rank-major publication table. Read this rank's slots.
+                rank_slots = common.slot_mapping.view(pcp_size, -1)[pcp_rank]
+                if rank_slots.numel() < num_decode_tokens:
+                    raise ValueError("PCP publication width is smaller than its live Q span")
+                slots = rank_slots[:num_decode_tokens]
+            else:
+                slots = common.slot_mapping[:num_decode_tokens]
             flash.slots[: slots.numel()].copy_(slots)
             flash.live_boundaries.zero_()
             live = (flash.used_q > 0).to(torch.int32)
@@ -450,7 +476,7 @@ class FlashMLAMetadataBuilder:
             flash.positions.zero_()
             positions = common.positions[:num_decode_tokens]
             flash.positions[: positions.numel()].copy_(positions)
-            if self.use_rope:
+            if self.use_rope and not pcp:
                 assert flash.cos is not None and flash.sin is not None
                 cos, sin = get_cos_and_sin_mla(flash.positions)
                 flash.cos.copy_(cos)

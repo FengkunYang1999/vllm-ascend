@@ -38,6 +38,7 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     is_pcp_decode_sharding_enabled,
 )
 from vllm_ascend.attention.flashmla import (
+    FLASHMLA_BLOCK_SIZE,
     FLASHMLA_QK_DIM,
     FLASHMLA_V_DIM,
     FlashMLADecode,
@@ -288,6 +289,15 @@ class AscendMLADecodeMetadata:
 
 
 @dataclass
+class PCPMLAPrologMetadata:
+    """Cache publication order for one rank's padded Prolog input."""
+
+    local_slots: torch.Tensor
+    global_slots: torch.Tensor
+    num_replicated_tokens: int
+
+
+@dataclass
 class AscendMLAMetadata:
     """Metadata for MLACommon.
     NOTE: Please read the comment at the top of the file before trying to
@@ -335,7 +345,10 @@ class AscendMLAMetadata:
     pcp_sin: torch.Tensor | None = None
     # Resolved by the builder; execution must not infer layout from tensor sizes.
     uses_pcp_sharded_layout: bool = False
+    pcp_prolog: PCPMLAPrologMetadata | None = None
     external_flashmla: FlashMLADecode | None = None
+    # Idle ranks still publish KV; live rows can include decode and true prefill.
+    pcp_flashmla_step: bool = False
 
     def __post_init__(self):
         pass
@@ -509,6 +522,82 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
             external_flashmla=flash,
         )
 
+    def _build_pcp_flashmla(self, common):
+        """Lower rank-local PCP fragments, preserving phase counts and the global writer map."""
+        state = self.flashmla_state
+        if common.pcp_context is None or not self.is_pcp_decode_sharded or not common.causal or self.use_dcp:
+            raise RuntimeError("A5 PCP FlashMLA requires the PCP-only sharded target layout")
+        group = get_pcp_group()
+        p = group.world_size
+        slots = common.slot_mapping
+        padded = common.num_input_tokens
+        live = common.num_actual_tokens
+        if p != self.pcp_size or slots.numel() != p * padded or not 0 <= live <= padded:
+            raise ValueError("PCP publication slots must cover every rank's padded input")
+        if common.positions.numel() != padded:
+            raise ValueError("PCP Prolog needs padded local positions")
+        ndec, npre, dtok, _ = split_flashmla_requests(common)
+        # Runner already made each contiguous fragment a separate row: KV length
+        # is its last absolute position + 1, and block_table is in that row order.
+        # Causal mode 3 right-aligns each Q row independently against its prefix.
+        nrows = ndec + npre
+        if common.query_start_loc_cpu[nrows].item() != live:
+            raise ValueError("PCP fragment boundaries must cover all live local queries")
+        flash = None
+        if live:
+            flash = state.build(common, nrows, live, False, pcp_rank=group.rank_in_group, pcp_size=p)
+        meta = self.metadata_cls(
+            num_actual_tokens=live,
+            num_input_tokens=padded,
+            slot_mapping=slots,
+            query_start_loc=common.query_start_loc,
+            seq_lens=common.seq_lens,
+            seq_lens_cpu=common._seq_lens_cpu,
+            block_tables=common.block_table_tensor,
+            num_decodes=ndec,
+            num_prefills=npre,
+            num_decode_tokens=dtok,
+            attn_state=common.attn_state,
+            causal=True,
+            external_flashmla=flash,
+            uses_pcp_sharded_layout=True,
+            pcp_flashmla_step=True,
+        )
+        # Keep the native writer's (local slots, rank-major publication slots,
+        # replicated prefix) contract even when this rank owns zero queries.
+        self._build_pcp_prolog_metadata(meta, common)
+        if meta.pcp_prolog is None:
+            raise RuntimeError("A5 PCP FlashMLA needs the PCP Prolog publication plan")
+        meta.pcp_cos, meta.pcp_sin = get_cos_and_sin_mla(common.positions.long(), use_cache=False)
+        return meta
+
+    def _build_pcp_prolog_metadata(
+        self,
+        metadata: AscendMLAMetadata,
+        common_attn_metadata: AscendCommonAttentionMetadata,
+    ) -> None:
+        if not self.use_mla_rope or self.rope_dim == 0:
+            return
+        context = common_attn_metadata.pcp_context
+        has_global_prefill = context is not None and context.global_batch.is_prefilling_np.any()
+        if not metadata.uses_pcp_sharded_layout or not (
+            self.is_pcp_decode_sharded or metadata.num_prefills > 0 or has_global_prefill
+        ):
+            return
+        group = get_pcp_group()
+        rank_slots = metadata.slot_mapping.view(group.world_size, -1)
+        replicated = get_pcp_num_replicated_tokens(metadata.num_decode_tokens, self.is_pcp_decode_sharded)
+        local_slots = rank_slots[group.rank_in_group]
+        if replicated and group.rank_in_group != 0:
+            # Only rank 0 carries slots for replicated decode in the expanded
+            # mapping, but every PCP rank keeps that prefix in its own cache.
+            local_slots = torch.cat((rank_slots[0, :replicated], local_slots[replicated:]))
+        metadata.pcp_prolog = PCPMLAPrologMetadata(
+            local_slots=local_slots.contiguous(),
+            global_slots=rank_slots[:, replicated:].reshape(-1),
+            num_replicated_tokens=replicated,
+        )
+
     @staticmethod
     def determine_chunked_prefill_workspace_size(vllm_config: VllmConfig) -> int:
         return ascend_chunked_prefill_workspace_size(vllm_config)
@@ -605,6 +694,8 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         self._pcp_context = common_attn_metadata.pcp_context
         self._pcp_cache_group_idx = common_attn_metadata.pcp_cache_group_idx
         if self.flashmla_state is not None:
+            if self.use_pcp:
+                return self._build_pcp_flashmla(common_attn_metadata)
             return self._build_external_flashmla(common_prefix_len, common_attn_metadata)
         pcp_shard_slot_mapping = (
             common_attn_metadata.slot_mapping if uses_pcp_sharded_layout(common_attn_metadata, self.use_pcp) else None
@@ -933,6 +1024,8 @@ class AscendMLAMetadataBuilder(MLACommonMetadataBuilder[AscendMLAMetadata]):
         if (self.use_dcp or self.flashmla_state is not None) and capture_metadata.is_prefilling is None:
             capture_metadata.is_prefilling = torch.zeros(capture_metadata.num_reqs, dtype=torch.bool)
         if self.flashmla_state is not None:
+            if self.use_pcp:
+                raise RuntimeError("A5 PCP FlashMLA is eager-only")
             assert capture_metadata.num_reqs <= capture_metadata.num_actual_tokens * self.reorder_batch_threshold
             assert capture_metadata.max_query_len <= self.reorder_batch_threshold
             return self._build_external_flashmla(0, capture_metadata, retain_for_graph=True)
@@ -1092,6 +1185,15 @@ class AscendMLAImpl(MLAAttentionImpl):
         self.mlapo_num_heads = self.num_heads
         self.mlapo_weight_quant_mode = 3
         self._mlapo_uses_native_weights = False
+        # The external causal operator does not implement these score modifiers.
+        self._pcp_flashmla_unsupported_attention = (
+            attn_type not in (None, "decoder")
+            or sliding_window is not None
+            or alibi_slopes is not None
+            or bool(logits_soft_cap)
+            or kv_sharing_target_layer_name is not None
+            or self.dcp_q_replicate_enabled
+        )
         self.use_flashmla: bool = self._can_use_flashmla()
         self._flashmla_writer_buffers: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
 
@@ -1110,8 +1212,31 @@ class AscendMLAImpl(MLAAttentionImpl):
         if self.fa_quant_layer or self.dtype not in (torch.bfloat16, torch.float16) or self.enable_kv_nz:
             return False
         dcp_size = config.parallel_config.decode_context_parallel_size
-        # History sees all Q heads in the DCP group; current uses local heads.
-        if self.use_pcp or self.num_heads * dcp_size not in MLA_FLASH_SUPPORTED_Q_HEADS:
+        if self.use_pcp:
+            ascend_config = get_ascend_config()
+            if not (
+                ascend_config.mla_config.enable_pcp_flashmla
+                and get_current_hardware_profile().supports(HardwareCapability.PCP_DENSE_FLASH_MLA)
+                and self.is_pcp_decode_sharded
+                and dcp_size == 1
+                and config.parallel_config.pipeline_parallel_size == 1
+                and config.model_config.enforce_eager
+                and config.speculative_config is None
+                and config.kv_transfer_config is None
+                and not enable_sfa(config)
+                and ascend_config.kvpp_config.size == 1
+                and not ascend_config.sparse_kv_offload_config.enabled
+                and config.cache_config.block_size == FLASHMLA_BLOCK_SIZE
+                and not self._pcp_flashmla_unsupported_attention
+                and isinstance(get_offloader(), NoopOffloader)
+                and self.dtype == torch.bfloat16
+                and config.cache_config.cache_dtype in ("auto", "bfloat16")
+                and not self.use_output_gate
+                and self.supports_prolog_v3_writer()
+            ):
+                return False
+        # DCP history sees all distinct Q heads; PCP-only keeps local heads.
+        if self.num_heads * dcp_size not in MLA_FLASH_SUPPORTED_Q_HEADS:
             return False
         if not supports_component_major_mla_pd(config):
             return False
@@ -1433,7 +1558,9 @@ class AscendMLAImpl(MLAAttentionImpl):
         if not isinstance(attn_module, MLAAttention):
             return
         cache_spec = attn_module.get_kv_cache_spec(config)
-        if supports_strided_mla_cache(config, attn_module, cache_spec):
+        # The PCP FlashMLA lane writes private dense pages, then publishes into
+        # fused history. Native PCP keeps its existing writer/layout contract.
+        if (self.use_pcp and self.use_flashmla) or supports_strided_mla_cache(config, attn_module, cache_spec):
             self._prepare_prolog_v3_weights()
 
     def _load_fa_quant_scales(self):
@@ -2459,6 +2586,55 @@ class AscendMLAImpl(MLAAttentionImpl):
             current_pe_cache.flatten(0, 1)[:num_tokens],
         )
 
+    def _prepare_pcp_prolog_v3(self, hidden_states, attn_metadata: AscendMLAMetadata, plan: PCPMLAPrologMetadata):
+        """Use one padded input per PCP rank, even when this rank has no actual queries."""
+        n = plan.local_slots.numel()
+        cos, sin = attn_metadata.pcp_cos, attn_metadata.pcp_sin
+        if (
+            hidden_states.shape[0] != n
+            or cos is None
+            or sin is None
+            or cos.shape[0] != n
+            or sin.shape[0] != n
+            or not 0 <= attn_metadata.num_decode_tokens <= attn_metadata.num_actual_tokens <= n
+        ):
+            raise RuntimeError("PCP Prolog requires matching padded inputs, RoPE tables and local token counts.")
+        if n == 0:
+            return None
+        buffers = self._flashmla_writer_buffers
+        if buffers is None or n > buffers[2].numel():
+            raise RuntimeError("PCP Prolog input exceeds the profiled current-KV workspace.")
+        nope, rope, linear_slots = buffers
+        blocks = cdiv(n, nope.shape[1])
+        return hidden_states, cos, sin, (nope[:blocks], rope[:blocks]), linear_slots[:n]
+
+    @staticmethod
+    def _publish_pcp_prolog_kv(plan: PCPMLAPrologMetadata, prolog_cache, kv_cache):
+        """Publish owned history rows; return full local current KV for both attention phases."""
+        n, prefix = plan.local_slots.numel(), plan.num_replicated_tokens
+        nope, rope = (cache.flatten(0, 1)[:n] for cache in prolog_cache)
+        if prefix:
+            DeviceOperator.reshape_and_cache(
+                key=nope[:prefix],
+                value=rope[:prefix],
+                key_cache=kv_cache[0],
+                value_cache=kv_cache[1],
+                slot_mapping=plan.local_slots[:prefix],
+            )
+        if plan.global_slots.numel():
+            # Only the suffix is sharded. History ownership (-1) must not mask local current KV.
+            packed = torch.cat((nope[prefix:], rope[prefix:]), dim=-1)
+            gathered = get_pcp_group().all_gather(packed, dim=0)
+            global_nope, global_rope = gathered.split((nope.shape[-1], rope.shape[-1]), dim=-1)
+            DeviceOperator.reshape_and_cache(
+                key=global_nope.contiguous(),
+                value=global_rope.contiguous(),
+                key_cache=kv_cache[0],
+                value_cache=kv_cache[1],
+                slot_mapping=plan.global_slots,
+            )
+        return nope, rope
+
     def mla_preprocess_prolog_v3(self, hidden_states, kv_cache, attn_metadata):
         """Use PROLOG_V3 for both decode and prefill MLA preprocessing.
 
@@ -3026,6 +3202,57 @@ class AscendMLAImpl(MLAAttentionImpl):
             decode_q_pe = decode_q_pe[:, : self.num_heads]
         return decode_q_nope, decode_q_pe
 
+    def _forward_pcp_flashmla(self, hidden_states, fused_cache, metadata):
+        """Publish this layer's KV on all PCP ranks, then evaluate just its local Q rows."""
+        if (
+            not isinstance(fused_cache, torch.Tensor)
+            or fused_cache.ndim != 4
+            or tuple(fused_cache.shape[1:]) != (FLASHMLA_BLOCK_SIZE, 1, FLASHMLA_QK_DIM)
+            or fused_cache.dtype != torch.bfloat16
+        ):
+            raise RuntimeError("A5 PCP FlashMLA requires the original BF16 token-fused BBND cache")
+        if (
+            fused_cache.stride(-1) != 1
+            or fused_cache.stride(1) != FLASHMLA_QK_DIM
+            or fused_cache.stride(0) < FLASHMLA_BLOCK_SIZE * FLASHMLA_QK_DIM
+        ):
+            raise RuntimeError("A5 PCP FlashMLA only supports packed token rows and an optional page gap")
+        plan = metadata.pcp_prolog
+        if plan is None:
+            raise RuntimeError("PCP FlashMLA missing publication plan")
+        args = self._prepare_pcp_prolog_v3(hidden_states, metadata, plan)
+        live = metadata.num_actual_tokens
+        if args is None:
+            if live:
+                raise RuntimeError("PCP FlashMLA has live tokens but no Prolog input")
+            return None  # All ranks have zero padded width.
+        hidden, cos, sin, current_cache, writer_slots = args
+        ql, qr, *_ = self._run_prolog_v3(hidden, cos, sin, current_cache, writer_slots, quantize_query=False)
+        self._publish_pcp_prolog_kv(
+            plan, current_cache, (fused_cache[..., : self.kv_lora_rank], fused_cache[..., self.kv_lora_rank :])
+        )
+        if live == 0:
+            return None  # An idle rank has now participated in the same publication collective.
+        flash = metadata.external_flashmla
+        if flash is None or flash.query.shape[0] != live:
+            raise RuntimeError("PCP FlashMLA schedule does not match the live fragment rows")
+        ph = self._prolog_v3_weights["num_heads"]
+        # PROLOG may pad heads; FlashMLA uses the real local heads in both phases.
+        flash.query[..., : self.kv_lora_rank].copy_(ql.reshape(hidden.shape[0], ph, -1)[:live, : self.num_heads])
+        flash.query[..., self.kv_lora_rank :].copy_(qr.reshape(hidden.shape[0], ph, -1)[:live, : self.num_heads])
+        record_attention_compute_start()
+        latent, _ = flash.adapter.attention(
+            flash.query,
+            fused_cache,
+            block_table=flash.block_table,
+            cache_seqlens=flash.cache_lens,
+            cu_seqlens_q=flash.cu,
+            seqused_q=flash.used_q,
+            metadata=flash.schedule,
+            attn_mask=flash.attn_mask,
+        )
+        return self._v_up_proj(latent)
+
     def _forward_external_flashmla(self, preprocessed, fused_cache, metadata):
         flash = metadata.external_flashmla
         assert flash is not None
@@ -3428,6 +3655,17 @@ class AscendMLAImpl(MLAAttentionImpl):
         output_padded = output
         o_proj_input_shape = (_EXTRA_CTX.num_tokens, self.num_heads * self.v_head_dim)
         o_proj_input = torch.zeros(o_proj_input_shape, dtype=hidden_states.dtype, device=hidden_states.device)
+
+        if self.use_pcp and attn_metadata.pcp_flashmla_step:
+            # Both phases consume the same fragment schedule. Counts remain real
+            # even though Prolog and PCP publication include the padded span.
+            if self.layerwise_kv_cache_hook is not None:
+                self.layerwise_kv_cache_hook.wait_for_layer(layer_name)
+            local = self._forward_pcp_flashmla(hidden_states, external_flash_cache, attn_metadata)
+            if local is not None:
+                o_proj_input[:num_actual_tokens].copy_(local)
+            output[...] = self.o_proj(o_proj_input, is_prefill=attn_metadata.num_prefills > 0)[0]
+            return output_padded
 
         gate = None
         # ``use_output_gate`` is True whenever a standalone ``g_proj`` exists on

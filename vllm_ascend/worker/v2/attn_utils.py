@@ -69,6 +69,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder, DeepseekV41CacheBackend
+from vllm_ascend.attention.flashmla import FLASHMLA_BLOCK_SIZE, FLASHMLA_QK_DIM
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
@@ -838,14 +839,14 @@ def _uses_single_raw_mla_cache(
     if getattr(attn_module, "indexer", None) is not None:
         return False
     impl = getattr(attn_module, "impl", None)
+    if getattr(impl, "use_flashmla", False):
+        # FlashMLA's selector admits PCP only with its private writer and
+        # publication plan. Its reader always requires token-fused history.
+        return True
     if getattr(impl, "use_pcp", False) or getattr(impl, "is_pcp_decode_sharded", False):
         # PCP gathers and sharded-decode writes still use the legacy
         # preprocessing contract. Keep their allocation compatible with it.
         return False
-    if getattr(impl, "use_flashmla", False):
-        # The external reader retains its fused-cache contract, including
-        # DCP. Native FIA continues to follow the dependency's exclusions.
-        return True
     if enable_sfa(vllm_config):
         return False
     return supports_strided_mla_cache(vllm_config, attn_module, kv_cache_spec)
@@ -1931,6 +1932,25 @@ def _reshape_kv_cache_v2(
                 continue
 
             single_raw_mla_cache = get_single_raw_mla_backing(raw_cache)
+            if vllm_config.parallel_config.prefill_context_parallel_size > 1:
+                module = vllm_config.compilation_config.static_forward_context.get(layer_name)
+                impl = getattr(module, "impl", None)
+                if getattr(impl, "use_pcp", False) and getattr(impl, "use_flashmla", False):
+                    buffers = impl._flashmla_writer_buffers
+                    if not (
+                        single_raw_mla_cache is not None
+                        and _uses_single_raw_mla_cache(vllm_config, layer_name, kv_cache_spec)
+                        and kernel_block_size == kv_cache_spec.block_size == FLASHMLA_BLOCK_SIZE
+                        and kv_cache_spec.dtype == torch.bfloat16
+                        and kv_cache_spec.num_kv_heads == 1
+                        and kv_cache_spec.head_size == FLASHMLA_QK_DIM
+                        and not kv_cache_spec.scale_dim
+                        and not kv_cache_spec.store_on_host
+                        and buffers is not None
+                        and buffers[2].numel() >= vllm_config.scheduler_config.max_num_batched_tokens
+                        and getattr(impl, "_prolog_v3_weights", None) is not None
+                    ):
+                        raise ValueError(f"{layer_name}: incompatible cache or writer for A5 PCP FlashMLA")
 
             if single_raw_mla_cache is not None and _uses_single_raw_mla_cache(vllm_config, layer_name, kv_cache_spec):
                 kernel_blocks_per_manager = kv_cache_spec.block_size // kernel_block_size
