@@ -41,6 +41,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `kv_trace`                  | dict | `{}`    | Per-engine KV cache address diagnostics for Model Runner V2. `enabled` defaults to `false`; `action` accepts `"log"` (default) or `"raise"`. See [KV Trace](../feature_guide/kv_trace.md). |
 | `ascend_compilation_config`         | dict | `{}`    | Configuration options for ascend compilation                                                              |
 | `ascend_warmup_config`              | dict | `{}`    | Configuration options for startup warmup that overlaps weight loading                                     |
+| `mla_config`                        | dict | `{}`    | Configuration options for opting into restricted MLA execution paths. |
 | `eplb_config`                       | dict | `{}`    | Runner-specific EPLB extensions. See [Expert Parallelism Load Balancer](../feature_guide/expert_parallelism_load_balancer.md). |
 | `scheduler_config`                  | dict | `{}`    | Configuration options for Ascend scheduler extensions, including balance scheduling, recompute scheduling, DyntraLB, ShortRequestFirst, and dynamic chunked pipeline parallel. |
 | `refresh`                           | bool | `false` | Whether to refresh global Ascend configuration content. This is usually used by rlhf or ut/e2e test case. |
@@ -143,6 +144,23 @@ Both warmups run on a background thread during weight loading. The worker waits 
 | ---- | ---- | ------- | ----------- |
 | `enable_early_kernel_warmup` | bool | `False` | Compile the rejection sampler, penalty, and RMS norm Triton warmup kernels while weights load, so the regular kernel warmup hits the Triton cache. |
 | `enable_early_nz_warmup` | bool | `False` | Pay the one-time lazy initialization of the first NZ format cast while weights load. Independent of the quantization scheme. |
+
+**mla_config**
+
+| Name | Type | Default | Description |
+| ---- | ---- | ------- | ----------- |
+| `enable_pcp_flashmla` | bool | `false` | Opt into experimental external FlashMLA for eligible A5 PCP decode and real prefill. Disabled by default; existing attention selection is preserved. |
+
+Use `--additional-config '{"mla_config":{"enable_pcp_flashmla":true}}'`
+with `--enforce-eager`. The value must be a JSON boolean; strings and integers
+are rejected. This option permits selection only for PCP greater than one,
+DCP=1 and PP=1, with BF16 queries and unquantized KV, RoPE and PROLOG V3.
+Speculative decoding, PD/cache-transfer connectors, quantized attention/KV,
+and attention output gates are excluded. Existing head-dimension and operator
+availability checks still apply. Unsupported configurations retain their existing
+attention path; enabling the option does not override those checks. The
+experimental path still requires A5 end-to-end accuracy and performance
+validation.
 
 **eplb_config**
 

@@ -1,0 +1,10 @@
+pr: 9
+entries:
+  - category: feature
+    hardware: [A5]
+    text: >-
+      Added a default-off experimental PCP-only FlashMLA path for eligible A5 MLA
+      decode and prefill, selected with `mla_config.enable_pcp_flashmla=true` in
+      `--additional-config` and `--enforce-eager`.
+      It requires PCP>1, DCP=1, PP=1, BF16 activations and unquantized KV;
+      static W8A8 projection compatibility and device validation remain pending.
