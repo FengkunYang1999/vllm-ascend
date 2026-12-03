@@ -75,6 +75,7 @@ if TYPE_CHECKING:
     from vllm.utils import FlexibleArgumentParser
     from vllm.v1.attention.backends.mla.prefill.base import MLAPrefillBackend
     from vllm.v1.attention.backends.mla.prefill.selector import MLAPrefillSelectorConfig
+    from vllm.v1.kv_cache_interface import KVCacheGroupSpec
     from vllm_ascend.ascend_config import AscendConfig
 else:
     ModelConfig = None
@@ -834,8 +835,9 @@ class NPUPlatform(Platform):
         # 8.Setup worker class, custom ops and scheduler (ascend_config -> vllm_config).
         _setup_worker_and_scheduler(vllm_config, ascend_config)
 
-        # 9.Validate SFA / DCP / KV and SP consistency (vllm_config)
-        _validate_sfa_dcp_kv_sp(vllm_config)
+        # 9.Validate DCP KV interleave and sequence parallelism (vllm_config).
+        _validate_initial_dcp_kv_interleave(vllm_config)
+        _validate_sequence_parallelism(vllm_config)
 
         # 10.Set pytorch NPU allocator env (vllm_config)
         _set_pytorch_npu_alloc_env(vllm_config)
@@ -1361,7 +1363,7 @@ def _validate_direct_reload_config(vllm_config: VllmConfig, ascend_config: Ascen
 def _check_ascend_config(vllm_config: VllmConfig, ascend_config) -> None:
     """Validate Ascend-specific options.
 
-    Covers the scheduler extension policies (enable_balance_scheduling / short_request_first_config /
+    Covers the scheduler extension policies (short_request_first_config /
     dyntra_lb_config / recompute_scheduler_enable). Reads from the AscendConfig singleton
     initialized from vllm_config; env fallbacks are handled inside AscendConfig.
     """
@@ -1381,23 +1383,11 @@ def _check_ascend_config(vllm_config: VllmConfig, ascend_config) -> None:
         additional_config = vllm_config.additional_config
     scheduler_extension_config = ascend_config.scheduler_config
 
-    # enable_balance_scheduling: only supported in PD-mixed mode
-    if scheduler_extension_config.enable_balance_scheduling:
-        kv_transfer_config = vllm_config.kv_transfer_config
-        kv_role = getattr(kv_transfer_config, "kv_role", None)
-        if kv_transfer_config is not None and kv_role != "kv_both":
-            raise ValueError(
-                "enable_balance_scheduling only supports PD-mixed mode "
-                "(kv_role='kv_both' or no kv_transfer_config), and is not supported in "
-                "PD-disaggregated mode (kv_role='kv_producer'/'kv_consumer')."
-            )
-
     _validate_kv_load_failure_policy(vllm_config)
     _validate_mooncake_connector_v1_role(vllm_config)
 
     # short_request_first_config requires FCFS and excludes batch-job and
-    # kv-consumer paths. When profiling-chunk is also enabled, the profiling
-    # chunk scheduler installs the SRF waiting queue itself.
+    # kv-consumer paths.
     if scheduler_extension_config.short_request_first_config.enabled:
         kv_transfer_config = vllm_config.kv_transfer_config
         kv_role = getattr(kv_transfer_config, "kv_role", None)
@@ -1420,6 +1410,28 @@ def _check_ascend_config(vllm_config: VllmConfig, ascend_config) -> None:
             vllm_config.scheduler_config.scheduler_cls = (
                 "vllm_ascend.core.short_request_first_scheduler.ShortRequestFirstAsyncScheduler"
             )
+        else:
+            if getattr(vllm_config, "diffusion_config", None) is not None:
+                raise ValueError(
+                    "Synchronous ShortRequestFirst scheduling cannot be combined with diffusion_config. "
+                    "Disable short_request_first_config to use the diffusion scheduler."
+                )
+            scheduler_cls = vllm_config.scheduler_config.scheduler_cls
+            if isinstance(scheduler_cls, type):
+                scheduler_cls = f"{scheduler_cls.__module__}.{scheduler_cls.__qualname__}"
+            if scheduler_cls not in (
+                None,
+                "vllm.v1.core.sched.scheduler.Scheduler",
+                "vllm_ascend.core.short_request_first_scheduler.ShortRequestFirstScheduler",
+            ):
+                raise ValueError(
+                    "Synchronous ShortRequestFirst scheduling cannot be combined with a custom scheduler_cls "
+                    f"({vllm_config.scheduler_config.scheduler_cls!r}). "
+                    "Disable short_request_first_config or use the default scheduler."
+                )
+            vllm_config.scheduler_config.scheduler_cls = (
+                "vllm_ascend.core.short_request_first_scheduler.ShortRequestFirstScheduler"
+            )
 
     dyntra_lb_config = scheduler_extension_config.dyntra_lb_config
     if dyntra_lb_config.enabled:
@@ -1430,8 +1442,6 @@ def _check_ascend_config(vllm_config: VllmConfig, ascend_config) -> None:
         # DP nodes, or together with the other scheduling modes rejected
         # below.
         # Verified models: Qwen3-30B, Qwen3.5-35B
-        if scheduler_extension_config.enable_balance_scheduling:
-            raise ValueError("DyntraLB cannot be used with enable_balance_scheduling.")
         kv_transfer_config = vllm_config.kv_transfer_config
         kv_role = getattr(kv_transfer_config, "kv_role", None)
         if kv_transfer_config is None or kv_role != "kv_consumer":
@@ -1795,17 +1805,15 @@ def _setup_worker_and_scheduler(
 def _swa_bounded_replay_unsupported_mode(ascend_config) -> str | None:
     """Name the Ascend mode that cannot honor SWA bounded replay.
 
-    Upstream implements the rewind inside ``Scheduler.schedule()``. Four Ascend
-    modes replace that method with a verbatim copy of an older upstream body, so
+    Upstream implements the rewind inside ``Scheduler.schedule()``. Recompute
+    and DyntraLB replace that method with a copy of an older upstream body, so
     they neither rewind a prefix hit nor realize that the chunk they scheduled
-    is a replay; activating any of them therefore has to turn the switch off.
+    is a replay; activating either mode therefore has to turn the switch off.
 
     The other two modes reach upstream's ``schedule()`` and inherit the rewind:
     ``batch_job_aware_scheduler`` calls ``super()``, and
     ``short_request_first_scheduler`` does not override ``schedule()`` at all --
-    it only installs a request queue. Note that ``enable_balance_scheduling`` is
-    a fork despite being a monkeypatch rather than a ``scheduler_cls``, and that
-    its ``super().schedule()`` fallback only applies while balancing is off.
+    it only installs a request queue.
 
     """
     scheduler_config = ascend_config.scheduler_config
@@ -1813,8 +1821,6 @@ def _swa_bounded_replay_unsupported_mode(ascend_config) -> str | None:
         return "recompute_scheduler_enable"
     if scheduler_config.dyntra_lb_config.enabled:
         return "dyntra_lb_config"
-    if scheduler_config.enable_balance_scheduling:
-        return "enable_balance_scheduling"
     return None
 
 
@@ -1852,63 +1858,157 @@ def _downgrade_swa_bounded_replay(vllm_config: VllmConfig, ascend_config) -> Non
     )
 
 
-def _validate_sfa_dcp_kv_sp(vllm_config: VllmConfig) -> None:
+def _uses_kimi_fp8_mooncake(vllm_config: VllmConfig) -> bool:
+    transfer_config = vllm_config.kv_transfer_config
+    return (
+        getattr(vllm_config.model_config, "architecture", None) == "KimiK31ForConditionalGeneration"
+        and vllm_config.cache_config.cache_dtype == "fp8"
+        and transfer_config is not None
+        and transfer_config.kv_connector in ("MooncakeConnectorV2", "MooncakePullConnector")
+    )
+
+
+def _apply_legacy_dcp_kv_interleave(vllm_config: VllmConfig) -> None:
+    # TODO: When upstream removes --dcp-kv-cache-interleave-size, remove this
+    # helper and the legacy field check in allows_dcp_kv_interleave_auto_resolution().
     parallel_config = vllm_config.parallel_config
-    cache_config = vllm_config.cache_config
-    model_config = vllm_config.model_config
+    kv_transfer_config = vllm_config.kv_transfer_config
+    if (
+        parallel_config.decode_context_parallel_size <= 1
+        or kv_transfer_config is None
+        or not kv_transfer_config.is_kv_transfer_instance
+    ):
+        return
+
+    # Match EngineCore's precedence for an explicitly set legacy value.
+    legacy_interleave = parallel_config.dcp_kv_cache_interleave_size
+    if legacy_interleave > 1 and legacy_interleave != parallel_config.cp_kv_cache_interleave_size:
+        parallel_config.cp_kv_cache_interleave_size = legacy_interleave
+        logger.warning_once(
+            "cp_kv_cache_interleave_size is overridden by dcp_kv_cache"
+            "_interleave_size. And dcp-kv-cache-interleave-size will be "
+            "deprecated when PCP is fully supported."
+        )
+
+
+def validate_dcp_kv_interleave(vllm_config: VllmConfig, block_size: int) -> None:
+    _apply_legacy_dcp_kv_interleave(vllm_config)
+    parallel_config = vllm_config.parallel_config
+    kv_transfer_config = vllm_config.kv_transfer_config
 
     use_dcp = parallel_config.decode_context_parallel_size > 1
-    use_sparse = model_uses_sfa_sparse(model_config)
-    # Hybrid Kimi enlarges manager blocks to hold KDA state pages. The
-    # Mooncake pull path transfers kernel blocks and retains the DCP token
-    # interleave; changing that interleave after worker initialization would
-    # reinterpret the already allocated block tables.
-    interleave = parallel_config.cp_kv_cache_interleave_size
+    use_sparse = model_uses_sfa_sparse(vllm_config.model_config)
+    # Consecutive KV tokens assigned to one DCP rank before switching ranks.
+    cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
+    interleave_hint = (
+        "Set --cp-kv-cache-interleave-size to the final KV cache block size "
+        "or omit it to use that size automatically. "
+        "Remove the legacy --dcp-kv-cache-interleave-size if set."
+    )
+
+    # Hybrid Kimi can use larger KV manager blocks to fit KDA state pages.
+    # Mooncake pulls attention KV in kernel blocks, so the DCP interleave
+    # may be smaller than the manager block. It must divide the manager
+    # block size and be a multiple of the kernel block size.
     hybrid_kernel_interleave = (
-        getattr(model_config, "architecture", None) == "KimiK31ForConditionalGeneration"
-        and cache_config.cache_dtype == "fp8"
-        and vllm_config.kv_transfer_config is not None
-        and vllm_config.kv_transfer_config.kv_connector in ("MooncakeConnectorV2", "MooncakePullConnector")
-        and interleave > 0
-        and cache_config.block_size % interleave == 0
+        _uses_kimi_fp8_mooncake(vllm_config)
+        and cp_kv_cache_interleave_size > 0
+        and block_size % cp_kv_cache_interleave_size == 0
     )
     if use_dcp and hybrid_kernel_interleave:
         from vllm.v1.worker.utils import select_common_block_size
 
         from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 
-        kernel_block_size = select_common_block_size(cache_config.block_size, [AscendSFABackend])
-        if interleave % kernel_block_size:
+        kernel_block_size = select_common_block_size(block_size, [AscendSFABackend])
+        if cp_kv_cache_interleave_size % kernel_block_size:
             raise ValueError(
-                "Mooncake local DCP interleave must be a positive multiple of the kernel block size: "
-                f"interleave={interleave}, kernel_block_size={kernel_block_size}"
+                "Mooncake DCP requires the interleave size to divide the KV cache block size "
+                "and be a positive multiple of the kernel block size. "
+                f"Got interleave={cp_kv_cache_interleave_size}, block_size={block_size}, "
+                f"kernel_block_size={kernel_block_size}. {interleave_hint}"
             )
     if (
-        vllm_config.kv_transfer_config is not None
-        and cache_config.block_size != parallel_config.cp_kv_cache_interleave_size
+        kv_transfer_config is not None
+        and block_size != cp_kv_cache_interleave_size
         and use_dcp
         and not hybrid_kernel_interleave
     ):
-        raise AssertionError(
-            f"cp_kv_cache_interleave_size({parallel_config.cp_kv_cache_interleave_size}) "
-            f"and block_size({cache_config.block_size}) "
-            "needs to be equal if DCP is enabled in P/D disaggregate and kv pool scenario."
+        raise ValueError(
+            "DCP with P/D disaggregation or KV pooling requires the interleave size "
+            "to match the KV cache block size. "
+            f"Got interleave={cp_kv_cache_interleave_size}, block_size={block_size}. {interleave_hint}"
         )
 
-    if (
-        use_sparse
-        and use_dcp
-        and parallel_config.cp_kv_cache_interleave_size != cache_config.block_size
-        and not hybrid_kernel_interleave
-    ):
+    if use_sparse and use_dcp and cp_kv_cache_interleave_size != block_size and not hybrid_kernel_interleave:
         logger.warning_once(
             "The current SFA decode-context-parallel implementation requires "
-            f"cp_kv_cache_interleave_size({parallel_config.cp_kv_cache_interleave_size})"
-            f" == block_size({cache_config.block_size}). "
-            f"Override cp_kv_cache_interleave_size to {cache_config.block_size}."
+            f"cp_kv_cache_interleave_size({cp_kv_cache_interleave_size})"
+            f" == block_size({block_size}). "
+            f"Override cp_kv_cache_interleave_size to {block_size}."
         )
-        vllm_config.parallel_config.cp_kv_cache_interleave_size = cache_config.block_size
+        parallel_config.cp_kv_cache_interleave_size = block_size
 
+
+def allows_dcp_kv_interleave_auto_resolution(vllm_config: VllmConfig) -> bool:
+    """Return whether this configuration allows automatic DCP interleave resolution.
+
+    This stays true after the interleave is resolved so workers can sync the
+    final value to draft configs. The legacy setting must be at its default.
+    """
+    transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+    if transfer_config is None or not transfer_config.is_kv_transfer_instance:
+        return False
+
+    parallel_config = vllm_config.parallel_config
+    return (
+        parallel_config.decode_context_parallel_size > 1
+        and parallel_config._allow_auto_resolve_cp_interleave_size
+        and parallel_config.dcp_kv_cache_interleave_size == 1
+    )
+
+
+def adjust_dcp_kv_cache_interleave_size(
+    vllm_config: VllmConfig,
+    kv_cache_groups: list[KVCacheGroupSpec],
+) -> None:
+    """Fill the default DCP KV cache interleave from the global cache groups."""
+    if (
+        not kv_cache_groups
+        or not allows_dcp_kv_interleave_auto_resolution(vllm_config)
+        or vllm_config.parallel_config.cp_kv_cache_interleave_size != 1
+    ):
+        return
+
+    from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
+
+    from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
+
+    # Match EngineCore's scheduler geometry: use the first spec of a
+    # uniform group and prefer groups that participate in prefix caching.
+    specs = [group.kv_cache_spec for group in kv_cache_groups]
+    specs = [spec.first_spec if isinstance(spec, UniformTypeKVCacheSpecs) else spec for spec in specs]
+    block_sizes = [spec.block_size for spec in specs if is_prefix_cacheable(spec)]
+    block_size = min(block_sizes or [spec.block_size for spec in specs])
+    if block_size != 1:
+        logger.info_once(
+            "KV transfer with DCP adjusts cp_kv_cache_interleave_size from 1 to block_size %d.",
+            block_size,
+        )
+    vllm_config.parallel_config.cp_kv_cache_interleave_size = block_size
+
+
+def _validate_initial_dcp_kv_interleave(vllm_config: VllmConfig) -> None:
+    # KV cache grouping fills the omitted interleave from the final block size.
+    skip_initial_validation = (
+        vllm_config.parallel_config.cp_kv_cache_interleave_size == 1
+        and allows_dcp_kv_interleave_auto_resolution(vllm_config)
+    )
+    if not skip_initial_validation:
+        validate_dcp_kv_interleave(vllm_config, vllm_config.cache_config.block_size)
+
+
+def _validate_sequence_parallelism(vllm_config: VllmConfig) -> None:
     if enable_sp(vllm_config):
         if vllm_config.parallel_config.tensor_parallel_size <= 1:
             raise AssertionError("Sequence parallelism is only supported when tp_size > 1.")

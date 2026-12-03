@@ -545,7 +545,6 @@ class AscendConfig:
             "enable_kv_nz": false,
             "kv_trace": {"enabled": false, "action": "log"},
             "kv_pool_range_debug": false,
-            "enable_mc2_hierarchy_comm": false,
             "sfa_dcp_force_tmajor_restore": false,
             "enable_force_eplb": false,
             "enable_pcp_o_proj_weight_sharding": true,
@@ -560,6 +559,7 @@ class AscendConfig:
             "msmonitor_use_daemon": false,
             "enable_transpose_kv_cache_by_block": true,
             "weight_nz_mode": 1,
+            "fp8_mode": "mxfp8",
             "enable_shared_expert_dp": false,
             "enable_sparse_sfa_c8": false,
             "enable_sparse_li_c8": false,
@@ -608,7 +608,6 @@ class AscendConfig:
                 "mlp_tensor_parallel_size": 1
             },
             "scheduler_config": {
-                "enable_balance_scheduling": false,
                 "recompute_scheduler_enable": false,
                 "short_request_first_config": {
                     "enabled": false,
@@ -654,8 +653,8 @@ class AscendConfig:
     - Pure-derived fields computed automatically and not user-settable:
       ``enable_sp_by_pass``, ``pd_tp_ratio``, ``pd_head_ratio``,
       ``num_head_replica``.
-    - Deprecated top-level scheduler keys (``enable_balance_scheduling``,
-      ``recompute_scheduler_enable``, ``short_request_first_config``,
+    - Deprecated top-level scheduler keys (``recompute_scheduler_enable``,
+      ``short_request_first_config``,
       ``batch_job_sched_config``) still resolve,
       but emit deprecation warnings; prefer nesting under
       ``scheduler_config`` as shown above.
@@ -680,7 +679,6 @@ class AscendConfig:
     enable_kv_nz: bool = False
     kv_trace: KVTraceConfig = dataclasses.field(default_factory=KVTraceConfig)
     kv_pool_range_debug: bool = False
-    enable_mc2_hierarchy_comm: bool = False  # deprecated, will be replaced by mc2_comm_alg = "hierarchy"
     sfa_dcp_force_tmajor_restore: bool = False
     enable_force_eplb: bool = False
     enable_pcp_o_proj_weight_sharding: bool = True
@@ -728,6 +726,7 @@ class AscendConfig:
     msmonitor_use_daemon: bool = False
     enable_transpose_kv_cache_by_block: bool = True
     weight_nz_mode: int = 1
+    fp8_mode: Literal["mxfp8", "native"] = "mxfp8"
 
     # ---- sub-configs (no vllm_config dep): pydantic dict→dataclass coercion ----
     ascend_compilation_config: AscendCompilationConfig = dataclasses.field(default_factory=AscendCompilationConfig)
@@ -774,9 +773,6 @@ class AscendConfig:
     def _validate_user_input_ranges(self):
         if self.weight_nz_mode not in (0, 1, 2):
             raise ValueError(f"weight_nz_mode must be one of 0, 1, or 2; got {self.weight_nz_mode}")
-        # TODO(zzzzwwjj): remove it after deprecating `enable_mc2_hierarchy_comm`.
-        if self.enable_mc2_hierarchy_comm:
-            self.mc2_comm_alg = "hierarchy"
         # TODO(zzzzwwjj): Currently, there are many problems with the megamoe op.
         # We will first roll back the megamoe internally and keep `enable_fused_mc2=2`
         # to enable the megamoe for testing capabilities.
@@ -1798,7 +1794,6 @@ class SchedulerConfig:
     typed fields that pydantic coerces from nested dicts.
     """
 
-    enable_balance_scheduling: bool = False
     recompute_scheduler_enable: bool = False
     short_request_first_config: ShortRequestFirstConfig = dataclasses.field(default_factory=ShortRequestFirstConfig)
     batch_job_sched_config: BatchJobSchedConfig = dataclasses.field(default_factory=BatchJobSchedConfig)
@@ -1813,6 +1808,13 @@ class SchedulerConfig:
         elif not isinstance(scheduler_config, dict):
             raise ValueError(
                 f"additional_config.scheduler_config must be a dict, got {type(scheduler_config).__name__}."
+            )
+
+        if "enable_balance_scheduling" in scheduler_config or "enable_balance_scheduling" in additional_config:
+            raise ValueError(
+                "Balance scheduling has been removed. Remove enable_balance_scheduling from "
+                "additional_config.scheduler_config and the legacy top-level additional_config, "
+                "including when set to false. The cross-DP admission gate is no longer available."
             )
 
         def _resolve(config_key: str, default: Any) -> Any:
@@ -1835,9 +1837,6 @@ class SchedulerConfig:
             return default
 
         resolved = {
-            # Balance scheduling is configured only through additional_config;
-            # the legacy environment fallback has been removed.
-            "enable_balance_scheduling": _resolve("enable_balance_scheduling", False),
             "recompute_scheduler_enable": _resolve("recompute_scheduler_enable", False),
             # Let pydantic coerce the resolved dicts into typed sub-configs.
             "short_request_first_config": _resolve("short_request_first_config", {}),
@@ -1848,20 +1847,6 @@ class SchedulerConfig:
         # typos instead of the resolver silently dropping them.
         resolved.update({key: value for key, value in scheduler_config.items() if key not in resolved})
         return cls(**resolved)  # type: ignore[arg-type]
-
-    @model_validator(mode="after")
-    def _warn_balance_scheduling_deprecated(self) -> SchedulerConfig:
-        if self.enable_balance_scheduling:
-            logger.warning_once(
-                "Balance scheduling (scheduler_config.enable_balance_scheduling) is deprecated as of "
-                "vLLM Ascend v0.33.0 and will be removed in a future release. "
-                "It remains active while enabled. Set "
-                "additional_config.scheduler_config.enable_balance_scheduling=false (the default) "
-                "to use the normal scheduler path. See "
-                "https://github.com/vllm-project/vllm-ascend/issues/23229 for the sunset plan "
-                "and to share workloads that still require the global admission gate."
-            )
-        return self
 
 
 @config
@@ -2106,7 +2091,6 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
         "_sparse_li_layer_filter_enabled",
         # SchedulerConfig-internal top-level legacy keys (resolved internally,
         # then replaced by the typed scheduler_config passed above).
-        "enable_balance_scheduling",
         "recompute_scheduler_enable",
         "short_request_first_config",
         "batch_job_sched_config",
