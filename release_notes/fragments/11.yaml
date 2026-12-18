@@ -1,0 +1,8 @@
+pr: 11
+entries:
+  - category: performance
+    text: >-
+      DeepSeek V4.1 prefill on Ascend 950 with prefill context parallelism
+      transfers sliding-window KV data in the cache's MXFP8 format, reducing
+      the payload from 1,024 to 544 bytes per row including scales.
+      No configuration change is required.
