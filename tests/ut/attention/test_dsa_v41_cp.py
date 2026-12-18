@@ -32,6 +32,7 @@ from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSl
 from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
 from vllm_ascend.models.deepseek_v41.compressor import DeepseekV41Compressor
 from vllm_ascend.models.deepseek_v41.indexer import DeepseekV41Indexer
+from vllm_ascend.models.deepseek_v41.mixed_quant_attention import MixedQuantPackedCacheOps
 from vllm_ascend.ops import rope_dsv4
 from vllm_ascend.ops.cv_linear import CVLinearWrapper
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
@@ -67,6 +68,59 @@ def test_cache_row_gather_keeps_padding_and_restore_order(monkeypatch, actual, p
     assert torch.equal(result, expected)
     if actual == padded and rows.is_contiguous() and actual:
         assert inputs[0].data_ptr() == rows.data_ptr()
+
+
+@pytest.mark.parametrize("actual", [0, 1, 2])
+def test_packed_swa_gather_preserves_paged_cache_bytes(monkeypatch, actual):
+    # Give data and scales distinct bit patterns, including bytes above 127.
+    def encode(values):
+        return (values[:, :1].int() + torch.arange(544)).to(torch.uint8)
+
+    def quantize(destination, values, slots, **kwargs):
+        assert destination.dtype == torch.float8_e4m3fn and destination.is_contiguous()
+        assert kwargs["quant_mode"] == "mxfp8_bf16" and kwargs["quant_group_size"] == 32 and kwargs["round_scale"]
+        assert values.shape == (actual, 512) and actual > 0
+        destination.view(torch.uint8)[slots.long()] = encode(values)
+
+    local = torch.arange(actual, dtype=torch.bfloat16)[:, None].expand(-1, 512)
+    remote = torch.tensor([170, 255], dtype=torch.bfloat16)[:, None].expand(-1, 512)
+    restore = torch.tensor([2, *range(actual), 3])
+    slots = torch.tensor([3, -1, 0, 2])[: len(restore)]
+    coords = torch.stack((slots // 2, slots % 2), dim=1).int()
+    coords[slots < 0] = -1
+    metadata = dsa_v41_cp.AscendDSAV41PCPMetadata.__new__(dsa_v41_cp.AscendDSAV41PCPMetadata)
+    metadata.global_metadata = SimpleNamespace(slot_mapping=coords, flat_slot_mapping=slots)
+    metadata.local_num_tokens_after_padding = 2
+    metadata.hidden_restore_idx = restore
+    metadata.swa_pack_slots = torch.arange(actual, dtype=torch.int32)
+    backing = torch.full((2, 3, 1, 544), 47, dtype=torch.uint8)
+    cache = backing[:, :2]
+    attn = SimpleNamespace(
+        packed_cache_ops=MixedQuantPackedCacheOps,
+        dsa_attn=SimpleNamespace(swa_cache_layer=SimpleNamespace(kv_cache=cache)),
+    )
+
+    def gather(send, dim):
+        assert dim == 0 and send.is_contiguous() and send.dtype == torch.uint8
+        assert send.shape == (2, 544) and torch.equal(send[:actual], encode(local))
+        assert torch.count_nonzero(send[actual:]) == 0
+        return torch.cat((send, encode(remote)))
+
+    def scatter(destination, indices, updates):
+        assert destination.dtype == updates.dtype == torch.int8
+        valid = indices[:, 0] >= 0
+        destination[indices[valid, 0], indices[valid, 1]] = updates[valid]
+
+    monkeypatch.setattr(torch.ops._C_ascend, "kv_compress_epilog_v2", quantize, raising=False)
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_scatter_nd_update_sk", scatter, raising=False)
+    monkeypatch.setattr(dsa_v41_cp, "get_pcp_group", lambda: SimpleNamespace(all_gather=gather))
+    expected = backing.clone()
+    # Reference order: restore BF16 rows first, then pack at the final slots.
+    for slot, row in zip(slots, encode(torch.cat((remote[:1], local, remote[1:])))):
+        if slot >= 0:
+            expected[slot // 2, slot % 2, 0] = row
+    dsa_v41_cp.AscendDSAV41PCPImpl._write_swa_cache(attn, metadata, local)
+    assert torch.equal(backing, expected)
 
 
 @pytest.mark.parametrize("pcp", [False, True])
@@ -688,6 +742,21 @@ def _build_planes(builders, batch):
 
 
 class TestPCPMetadata:
+    @pytest.mark.parametrize("scenario", ["prefill", "empty", "mixed", "decode", "graph"])
+    def test_packed_swa_uses_global_prefill_on_every_rank(self, builders, monkeypatch, scenario):
+        original = builders(2, 1, specialized=True, decode_sharded=True)["swa"]
+        spec = replace(original.kv_cache_spec, head_size=544, dtype=torch.uint8, cache_dtype_str="a5_mxfp8_bf16_scale")
+        monkeypatch.setattr(dsa_v41.DeviceOperator, "get_dsv41_packed_cache_ops", lambda: MixedQuantPackedCacheOps)
+        builder = type(original)(spec, original.layer_names, original.vllm_config, torch.device("cpu"))
+        builder.prepare_source_rope()
+        batch = _batch(2, 1, "prefill" if scenario == "graph" else scenario, decode_sharded=True)
+        batch.graph = scenario == "graph"
+        metadata = _build_planes({"swa": builder}, batch)[PREFIXES["swa"]]
+        if scenario in {"prefill", "empty"}:
+            assert torch.equal(metadata.swa_pack_slots, torch.arange(len(batch.local_ids), dtype=torch.int32))
+        else:
+            assert metadata.swa_pack_slots is None
+
     def test_sharded_decode_graph_reuses_c2_buffers_and_masks_padding(self, builders):
         owners = builders(2, 1, specialized=True, decode_sharded=True)
         addresses = None

@@ -235,6 +235,9 @@ class AscendDSAV41PCPMetadata(AscendDSAV41Metadata):
     # Maps scheduler token order to the rank-major gathered layout.
     hidden_restore_idx: torch.Tensor
     c2_metadata: V41PCPC2Metadata
+    # Local identity slots for the flat MXFP8 send buffer. An empty rank
+    # uses a zero-length view and still participates in the byte collective.
+    swa_pack_slots: torch.Tensor | None = None
 
     @classmethod
     def from_local_metadata(
@@ -268,6 +271,13 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
         self._is_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
         self._max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         self._hidden_restore_idx_buffer = torch.empty(self._max_tokens, dtype=torch.int64, device=device)
+        self._swa_pack_slots = None
+        if (
+            self._cache_kind == "swa"
+            and self._uses_a5_packed_cache
+            and kv_cache_spec.cache_dtype_str == "a5_mxfp8_bf16_scale"
+        ):
+            self._swa_pack_slots = torch.arange(self._max_tokens, dtype=torch.int32, device=device)
 
         # DualChunkSwap doubles prefill rows; decode graphs also pad requests.
         max_reqs = vllm_config.scheduler_config.max_num_seqs
@@ -630,9 +640,18 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
                 buffer_capacity=max(self._max_tokens, self._seq_lens.numel()),
             )
             shared["c2_metadata"] = c2_metadata
-        return AscendDSAV41PCPMetadata.from_local_metadata(
+        metadata = AscendDSAV41PCPMetadata.from_local_metadata(
             local_metadata, global_metadata, local_common.num_input_tokens, pcp_context.hidden_restore_idx, c2_metadata
         )
+        # Select the wire format from the global batch, including on idle ranks.
+        if (
+            self._swa_pack_slots is not None
+            and not full_graph_mode
+            and global_metadata.num_prefills == global_metadata.num_actual_reqs > 0
+            and global_metadata.num_decodes == 0
+        ):
+            metadata.swa_pack_slots = self._swa_pack_slots[: local_metadata.num_actual_tokens]
+        return metadata
 
 
 class AscendDSAV41PCPStateMetadataBuilder(
@@ -806,10 +825,25 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
         )
         return latent
 
-    @staticmethod
-    def _write_swa_cache(attn, metadata, value):
+    @classmethod
+    def _write_swa_cache(cls, attn, metadata, value):
         if isinstance(metadata, AscendDSAV41PCPMetadata):
-            value = AscendDSAV41PCPImpl._gather_cache_rows(value, metadata)
+            if metadata.swa_pack_slots is not None:
+                # Flat and paged epilogues store the same 512 MXFP8 bytes
+                # followed by 16 BF16 scales. Quantize once on the owner.
+                cache = attn.dsa_attn.swa_cache_layer.kv_cache
+                # Write straight into the padded send buffer, even for uneven splits.
+                packed = cache.new_empty((metadata.local_num_tokens_after_padding, cache.shape[-1]))
+                n = value.shape[0]
+                if n < packed.shape[0]:
+                    packed[n:].zero_()
+                if n:
+                    attn.packed_cache_ops.write_attention_cache(packed, metadata.swa_pack_slots, value, kind="win")
+                rows = cls._gather_cache_rows(packed, metadata)
+                if rows.shape[0]:
+                    v41.scatter_cache_sk(cache, metadata.global_metadata.slot_mapping, rows)
+                return
+            value = cls._gather_cache_rows(value, metadata)
             metadata = metadata.global_metadata
         AscendDSAV41Impl._write_swa_cache(attn, metadata, value)
 
