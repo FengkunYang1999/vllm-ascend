@@ -97,6 +97,104 @@ PREFIXES = {
 }
 
 
+@pytest.mark.parametrize(
+    "lengths,prefixes,rank_rows,packed_rows",
+    [
+        ([16], [0], [[0, 1, 2, 3, 12, 13, 14, 15], list(range(4, 12))], [[1, 3, 13, 15], [5, 7, 9, 11]]),
+        # The first request crosses odd chunk boundaries. The second starts
+        # at an even position and contributes an incomplete singleton.
+        ([9, 3], [5, 0], [[0, 1, 2, 9], [3, 4, 5, 6, 7, 8, 10, 11]], [[0, 2, 9], [4, 5, 6, 8, 10, 11]]),
+    ],
+)
+def test_compact_c2_prefill_matches_dense_cache_writes(monkeypatch, lengths, prefixes, rank_rows, packed_rows):
+    positions = torch.cat([start + torch.arange(n) for start, n in zip(prefixes, lengths)])
+    count = len(positions)
+    batch = SimpleNamespace(
+        num_reqs=len(lengths),
+        num_tokens=count,
+        num_scheduled_tokens=np.array(lengths),
+        query_start_loc_np=np.cumsum([0, *lengths]),
+        is_prefilling_np=np.ones(len(lengths), dtype=bool),
+        positions=positions,
+        num_computed_tokens_np=np.array(prefixes) + 1,
+        is_dummy=False,
+    )
+    padded = max(map(len, rank_rows))
+    restore = torch.empty(count, dtype=torch.long)
+    for rank, rows in enumerate(rank_rows):
+        restore[rows] = rank * padded + torch.arange(len(rows))
+
+    # Stand in for the first gather and local pooling with identifiable BF16 latents.
+    latent = torch.arange(count * 2).reshape(count, 2).bfloat16()
+    complete = positions % 2 == 1
+    flat = torch.where(complete, torch.arange(count) + 30, -1)
+    slots = torch.stack([flat, flat + 1], dim=1).int()
+    slots[~complete] = -1
+    cos = positions.view(-1, 1, 1, 1).float() - 1
+    metadata = SimpleNamespace(
+        compressor=SimpleNamespace(
+            cache=SimpleNamespace(flat_slot_mapping=flat), state=SimpleNamespace(c2_source_cos=cos, c2_source_sin=-cos)
+        ),
+        indexer=SimpleNamespace(cache=SimpleNamespace(slot_mapping=slots)),
+    )
+    impl = dsa_v41_cp.AscendDSAV41PCPImpl.__new__(dsa_v41_cp.AscendDSAV41PCPImpl)
+    impl.role = SimpleNamespace(compress_ratio=2)
+    impl._quantize_indexer_query = lambda *args: None
+    impl._compress_local_c2 = lambda attn, hidden, *_: hidden
+    attn = SimpleNamespace(
+        indexer=SimpleNamespace(update_keys=Mock()),
+        head_dim=2,
+        long_kv_cache=SimpleNamespace(kv_cache=object()),
+        packed_cache_ops=SimpleNamespace(write_attention_cache=Mock()),
+    )
+    rotary = Mock()
+    monkeypatch.setattr(dsa_v41.AscendDSAV41Impl, "_apply_rotary", rotary)
+    sends = latent.new_zeros(2, max(map(len, packed_rows)), 2)
+    for peer, selected in enumerate(packed_rows):
+        sends[peer, : len(selected)] = latent[selected]
+
+    def gather(value, dim):
+        assert dim == 0
+        torch.testing.assert_close(value, sends[rank])
+        return sends.flatten(0, 1).clone()
+
+    monkeypatch.setattr(dsa_v41_cp, "get_pcp_group", lambda: SimpleNamespace(all_gather=gather))
+    for rank, rows in enumerate(rank_rows):
+        swa = dsa_v41_cp.AscendDSAV41PCPMetadata.__new__(dsa_v41_cp.AscendDSAV41PCPMetadata)
+        swa.c2_metadata = dsa_v41_cp.build_v41_pcp_c2_metadata(
+            batch,
+            2,
+            rank,
+            torch.device("cpu"),
+            decode_sharded=False,
+            min_send_rows=0,
+            num_local_reqs=2 * len(lengths),
+            num_ring_rows=0,
+            buffers=None,
+            buffer_capacity=0,
+            compact_restore_idx=restore,
+            padded_tokens=padded,
+        )
+        impl._compress_and_write_caches(attn, latent[rows], None, None, SimpleNamespace(swa=swa), metadata)
+
+    keys, coords, key_cos, key_sin = attn.indexer.update_keys.call_args.args
+    _, actual_slots, values = attn.packed_cache_ops.write_attention_cache.call_args.args
+    valid = actual_slots >= 0
+    assert torch.equal(valid, coords[:, 0] >= 0)
+    order = torch.argsort(actual_slots[valid])
+    for actual, expected in (
+        (actual_slots, flat),
+        (coords, slots),
+        (keys, latent),
+        (values, latent),
+        (key_cos, cos),
+        (key_sin, -cos),
+        (rotary.call_args.args[2], cos),
+        (rotary.call_args.args[3], -cos),
+    ):
+        torch.testing.assert_close(actual[valid][order], expected[complete])
+
+
 @pytest.mark.parametrize("world", [2, 4, 8, 16])
 @pytest.mark.parametrize(
     "lengths,positions,drop_tail",
@@ -696,12 +794,28 @@ class TestPCPMetadata:
             batch.graph = True
             metadata = _build_planes(owners, batch)
             c2_metadata = metadata[PREFIXES["swa"]].c2_metadata
-            current = tuple(getattr(c2_metadata, name).data_ptr() for name in c2_metadata.__dataclass_fields__)
+            assert c2_metadata.compact is None
+            current = tuple(t.data_ptr() for t in vars(c2_metadata).values() if isinstance(t, torch.Tensor))
             if addresses is None:
                 addresses = current
             assert current == addresses
             assert c2_metadata.send_token_indices.numel() == batch.local.num_input_tokens
             assert torch.all(c2_metadata.ring_request_indices[len(batch.positions) :] == -1)
+
+    @pytest.mark.parametrize("scenario", ["prefill", "mixed", "empty", "graph", "unpacked"])
+    def test_compact_c2_fallback_and_dispatch(self, builders, scenario):
+        owners = builders(2, 1, specialized=True, decode_sharded=True)
+        owner = owners["swa"]
+        owner._uses_a5_packed_cache = scenario != "unpacked"
+        batch = _batch(2, 1, "prefill" if scenario in {"graph", "unpacked"} else scenario, decode_sharded=True)
+        batch.graph = scenario == "graph"
+        metadata = _build_planes({"swa": owner}, batch)[PREFIXES["swa"]]
+        compact = metadata.c2_metadata.compact
+        if scenario == "prefill":
+            assert compact.send_rows == 4
+            assert compact.local_rows.tolist() == [1, 3, 5, 7]
+        else:
+            assert compact is None
 
     @pytest.mark.parametrize("graph_width", [1, 8])
     @pytest.mark.parametrize("packed_cache", [False, True])
