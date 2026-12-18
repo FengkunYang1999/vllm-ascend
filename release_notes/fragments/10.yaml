@@ -1,0 +1,7 @@
+pr: 10
+entries:
+  - category: performance
+    text: >-
+      DeepSeek V4.1 prefill on Ascend 950 with prefill context parallelism and
+      DCP size 1 transfers fewer compressed KV rows between cards when the
+      input can be packed into a smaller batch. No configuration change is required.

@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, fields
 from typing import Any, ClassVar
 
+import numpy as np
 import torch
 from vllm.distributed import get_dcp_group, get_pcp_group
 from vllm.forward_context import get_forward_context
@@ -116,6 +117,54 @@ class _ReplicatedCacheImpl(AscendDSAV41Impl):
 
 
 @dataclass(frozen=True)
+class _CompactC2Rows:
+    """Fixed-size PCP sends and matching global cache rows, shared by C2 source layers."""
+
+    local_rows: torch.Tensor
+    global_rows: torch.Tensor
+    send_rows: int
+    unpad_rows: torch.Tensor | None
+
+
+def _compact_c2_rows(batch, rank_segments, rank, restore_idx, padded_tokens):
+    # Each adjacent pair *within a segment* has one odd absolute position.
+    # A singleton at the end can be incomplete, in which case its slots stay -1.
+    counts = [sum((s.num_tokens + 1) // 2 for s in segments) for segments in rank_segments]
+    width = max(counts)
+    total = sum(counts)
+    if width == 0 or width >= padded_tokens or total >= batch.num_tokens:
+        return None
+
+    # Keep the rank-major order. Only ragged sends need a second local copy to
+    # strip collective padding. Transfer the candidate row IDs once per batch.
+    ragged = min(counts) != width
+    plan = np.empty((3 if ragged else 2, total), dtype=np.int64)
+    cursor = 0
+    for peer, segments in enumerate(rank_segments):
+        if ragged:
+            plan[2, cursor : cursor + counts[peer]] = peer * width + np.arange(counts[peer])
+        for segment in segments:
+            start, end = segment.global_batch_slice.start, segment.global_batch_slice.stop
+            first = np.arange(start, end, 2)
+            stop = cursor + len(first)
+            plan[0, cursor:stop] = first
+            plan[1, cursor:stop] = np.minimum(first + 1, end - 1)
+            cursor = stop
+
+    indices = torch.from_numpy(plan)
+    if restore_idx.device.type != "cpu":
+        indices = indices.pin_memory().to(restore_idx.device, non_blocking=True)
+    first_rows, last_rows = indices[0], indices[1]
+    # Host-side prefix lengths can be optimistic after speculative rejection.
+    positions = batch.positions.index_select(0, first_rows)
+    global_rows = torch.where(positions.remainder(2) == 1, first_rows, last_rows)
+    start = sum(counts[:rank])
+    owned = global_rows[start : start + counts[rank]]
+    local_rows = restore_idx.index_select(0, owned) - rank * padded_tokens
+    return _CompactC2Rows(local_rows, global_rows, width, indices[2] if ragged else None)
+
+
+@dataclass(frozen=True)
 class V41PCPC2Metadata:
     """Rows exchanged for C2 pairing and per-request ring updates."""
 
@@ -129,6 +178,7 @@ class V41PCPC2Metadata:
     ring_request_indices: torch.Tensor
     # Request-relative offsets; the writer resolves slots from device positions.
     ring_token_offsets: torch.Tensor
+    compact: _CompactC2Rows | None = None
 
 
 def build_v41_pcp_c2_metadata(
@@ -144,6 +194,8 @@ def build_v41_pcp_c2_metadata(
     num_ring_rows,
     buffers,
     buffer_capacity,
+    compact_restore_idx=None,
+    padded_tokens=0,
 ):
     """Use runner segment ownership; send chunk ends and each request's ring tail."""
     query_lens = batch.num_scheduled_tokens[: batch.num_reqs]
@@ -155,6 +207,15 @@ def build_v41_pcp_c2_metadata(
     manager.pcp_world_size, manager.dcp_world_size = world, dcp_world_size
     manager.shard_decode_requests = decode_sharded
     rank_segments = [manager._get_rank_segments(r, query_lens, is_prefilling, query_start_rows) for r in range(world)]
+    compact = None
+    if (
+        compact_restore_idx is not None
+        and dcp_world_size == 1
+        and is_prefilling.all()
+        and not batch.is_dummy
+        and query_start_rows[-1] == batch.num_tokens
+    ):
+        compact = _compact_c2_rows(batch, rank_segments, rank, compact_restore_idx, padded_tokens)
     rank_send_rows = []
     for peer_segments in rank_segments:
         global_to_local_rows = {}
@@ -212,6 +273,7 @@ def build_v41_pcp_c2_metadata(
     # Pad on the host and copy directly into the final graph-stable buffers.
     ring_rows = num_ring_rows or len(ring_source_row_indices)
     return V41PCPC2Metadata(
+        compact=compact,
         send_token_indices=to_device_tensor("send_token_indices", send_token_indices, num_send_rows, 0, torch.int64),
         send_valid_mask=to_device_tensor(
             "send_valid_mask", [True] * len(send_token_indices), num_send_rows, False, torch.bool
@@ -623,6 +685,10 @@ class AscendDSAV41PCPMetadataBuilder(_ReplicatedCacheMetadataBuilder):
                 self._seq_lens.device,
                 decode_sharded=self._is_decode_sharded,
                 dcp_world_size=self.dcp_size,
+                compact_restore_idx=(
+                    pcp_context.hidden_restore_idx if self._uses_a5_packed_cache and not full_graph_mode else None
+                ),
+                padded_tokens=local_common.num_input_tokens,
                 min_send_rows=local_common.num_input_tokens if full_graph_mode else 0,
                 num_local_reqs=local_common.num_reqs,
                 num_ring_rows=global_common.num_input_tokens if full_graph_mode else 0,
@@ -840,8 +906,25 @@ class AscendDSAV41PCPImpl(_ReplicatedCacheImpl):
             source_cos, source_sin = global_metadata.rope(
                 attn.rotary_emb.layername, global_metadata.swa.num_input_tokens
             )
-        latent = self._gather_cache_rows(latent, local_metadata.swa)
-        self._write_compressed_caches(attn, latent, source_cos, source_sin, global_metadata)
+        compact = None
+        if self.role.compress_ratio == 2 and getattr(attn, "packed_cache_ops", None) is not None:
+            compact = local_metadata.swa.c2_metadata.compact
+        if compact is None:
+            latent = self._gather_cache_rows(latent, local_metadata.swa)
+            self._write_compressed_caches(attn, latent, source_cos, source_sin, global_metadata)
+            return
+
+        send = latent.index_select(0, compact.local_rows)
+        if send.shape[0] < compact.send_rows:
+            padded = send.new_zeros((compact.send_rows, send.shape[1]))
+            padded[: send.shape[0]].copy_(send)
+            send = padded
+        latent = get_pcp_group().all_gather(send, dim=0)
+        if compact.unpad_rows is not None:
+            latent = latent.index_select(0, compact.unpad_rows)
+        self._write_compressed_caches(
+            attn, latent, source_cos, source_sin, global_metadata, source_rows=compact.global_rows
+        )
 
     def forward(self, attn, positions, hidden_states, output=None):
         # Every layer has SWA metadata carrying the batch's PCP and prefill state.

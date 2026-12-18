@@ -728,15 +728,21 @@ class AscendDSAV41Impl:
             dense_indexer = prepared_indexer
         self._write_compressed_caches(attn, latent, source_cos, source_sin, global_metadata, dense_indexer)
 
-    def _write_compressed_caches(self, attn, latent, source_cos, source_sin, metadata, dense_indexer=None):
+    def _write_compressed_caches(
+        self, attn, latent, source_cos, source_sin, metadata, dense_indexer=None, *, source_rows=None
+    ):
         compressor_metadata = metadata.compressor
         indexer_metadata = metadata.indexer
         num_tokens = latent.shape[0]
-        # PCP restoration may remove padding retained by the source RoPE tables.
-        source_cos = source_cos[:num_tokens]
-        source_sin = source_sin[:num_tokens]
-        index_slots = indexer_metadata.cache.slot_mapping[:num_tokens]
-        long_slots = compressor_metadata.cache.slot_mapping[:num_tokens]
+
+        def select(rows):
+            # Compact PCP latents follow rank order. Keep RoPE and both cache
+            # destinations aligned without editing the shared metadata.
+            return rows[:num_tokens] if source_rows is None else rows.index_select(0, source_rows)
+
+        source_cos = select(source_cos)
+        source_sin = select(source_sin)
+        index_slots = select(indexer_metadata.cache.slot_mapping)
         if dense_indexer is None:
             attn.indexer.update_keys(latent, index_slots, source_cos, source_sin)
         else:
@@ -753,14 +759,14 @@ class AscendDSAV41Impl:
         if backend is not None:
             backend.write_attention_cache(
                 attn.long_kv_cache.kv_cache,
-                compressor_metadata.cache.flat_slot_mapping[:num_tokens],
+                select(compressor_metadata.cache.flat_slot_mapping),
                 latent.squeeze(1),
                 kind="cmp",
             )
         else:
             scatter_cache_sk(
                 attn.long_kv_cache.kv_cache,
-                long_slots,
+                select(compressor_metadata.cache.slot_mapping),
                 latent.squeeze(1),
             )
 
