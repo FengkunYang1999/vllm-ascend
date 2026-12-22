@@ -23,7 +23,7 @@ from collections.abc import Callable, Collection, Hashable, Iterable, Mapping, S
 from contextlib import contextmanager
 from copy import copy
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import torch
@@ -48,6 +48,7 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
     KVCacheSpec,
+    KVCacheTensor,
     KVQuantMode,
     MambaSpec,
     MLAAttentionSpec,
@@ -69,6 +70,7 @@ from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
+    KVCacheRuntimeShapes,
     requires_contiguous_pa_kv_cache,
     supports_strided_mla_cache,
     use_component_major_mla_pd_layout,
@@ -1429,12 +1431,35 @@ def _uses_contiguous_cache_components(backend: Any, layer_spec: KVCacheSpec) -> 
     return bool(hook(layer_spec)) if callable(hook) else bool(hook)
 
 
-def _supports_kv_cache_runtime_views(backend: Any, layer_spec: KVCacheSpec) -> bool:
-    return (
-        hasattr(backend, "get_runtime_shapes_and_dtypes")
-        or isinstance(layer_spec, (MambaSpec, CircularBufferSpec))
-        or is_hidden_state_cache_spec(layer_spec)
-    )
+def _select_kv_cache_runtime_view(
+    backend: Any, layer_spec: KVCacheSpec
+) -> Callable[..., tuple[KVCacheRuntimeShapes, tuple[torch.dtype, ...]]] | Literal["mamba", "single_tensor"] | None:
+    """Prefer the backend's shape hook, including inherited hooks, over spec-based views."""
+    hook = getattr(backend, "get_runtime_shapes_and_dtypes", None)
+    if callable(hook):
+        return hook
+    if hook is not None:
+        raise TypeError(f"{backend.__name__}.get_runtime_shapes_and_dtypes must be callable.")
+    if isinstance(layer_spec, MambaSpec):
+        return "mamba"
+    if isinstance(layer_spec, CircularBufferSpec) or is_hidden_state_cache_spec(layer_spec):
+        return "single_tensor"
+    return None
+
+
+def _create_single_tensor_cache_view(
+    backing: torch.Tensor,
+    layer_spec: KVCacheSpec,
+    num_blocks: int,
+    layout: KVCacheLayout,
+    descriptor: KVCacheTensor,
+    name: str,
+    start: int,
+) -> torch.Tensor:
+    # Upstream expects an absolute offset and a positive layer stride even for one layer.
+    layer_descriptor = replace(descriptor, layers=[name], offset=start, layer_stride=descriptor.block_stride)
+    (view,) = create_kv_cache_views(backing, layer_spec, num_blocks, layout, layer_descriptor)
+    return view
 
 
 def _has_contiguous_cache_in_cross_group_slot(
@@ -1497,38 +1522,26 @@ def create_kv_cache_runtime_views(
     for group, kernel_block_size in _runtime_cache_groups(attn_groups, kernel_block_sizes):
         spec = group.kv_cache_spec
         backend = group.backend
-        get_shapes_and_dtypes = getattr(backend, "get_runtime_shapes_and_dtypes", None)
         for name in group.layer_names:
             layer_spec = _get_layer_kv_cache_spec(spec, name)
             descriptor, num_blocks, start, raw = _slice_layer(name, layer_spec)
-            if get_shapes_and_dtypes is not None:
-                cache_shapes, dtypes = get_shapes_and_dtypes(
+            view_source = _select_kv_cache_runtime_view(backend, layer_spec)
+            if callable(view_source):
+                cache_shapes, dtypes = view_source(
                     layer_spec,
                     num_blocks,
                     layout=layout,
                     kernel_block_size=kernel_block_size,
                 )
                 uses_contiguous = _uses_contiguous_cache_components(backend, layer_spec)
-            elif isinstance(layer_spec, MambaSpec):
-                # Upstream Mamba/GDN backends do not implement Ascend's hook;
-                # their multi-state shapes and dtypes live directly on MambaSpec.
+            elif view_source == "mamba":
+                assert isinstance(layer_spec, MambaSpec)
                 cache_shapes = tuple((num_blocks, *shape) for shape in layer_spec.shapes)
                 dtypes = layer_spec.dtypes
                 uses_contiguous = False
-            elif isinstance(layer_spec, CircularBufferSpec) or is_hidden_state_cache_spec(layer_spec):
-                # Upstream single-tensor specs without an Ascend hook (e.g.
-                # extract_hidden_states and generic circular buffers) use
-                # upstream's [B, H, N, D] views directly. Narrow descriptor to
-                # this layer and keep layer_stride > 0 for compute_layout_strides.
-                layer_descriptor = replace(
-                    descriptor, layers=[name], offset=start, layer_stride=descriptor.block_stride
-                )
-                (caches[name],) = create_kv_cache_views(
-                    backing,
-                    layer_spec,
-                    num_blocks,
-                    layout,
-                    layer_descriptor,
+            elif view_source == "single_tensor":
+                caches[name] = _create_single_tensor_cache_view(
+                    backing, layer_spec, num_blocks, layout, descriptor, name, start
                 )
                 continue
             else:
@@ -1731,7 +1744,7 @@ def _can_use_unified_kv_cache(
     if not layout.is_block_compact or layout.is_block_outermost:
         return False
     if not all(
-        _supports_kv_cache_runtime_views(group.backend, _get_layer_kv_cache_spec(group.kv_cache_spec, name))
+        _select_kv_cache_runtime_view(group.backend, _get_layer_kv_cache_spec(group.kv_cache_spec, name)) is not None
         for group in attn_groups
         for name in group.layer_names
     ):
