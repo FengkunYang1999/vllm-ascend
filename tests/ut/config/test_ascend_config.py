@@ -336,16 +336,6 @@ class TestAscendConfig(TestBase):
         self.assertFalse(config.scheduler_config.short_request_first_config.enabled)
         self.assertFalse(config.rl_config.enabled)
 
-    def test_pcp_flashmla_is_opt_in(self):
-        options: dict[str, Any] = {"sparse_kv_offload_config": SimpleNamespace(enabled=False)}
-        self.assertIs(AscendConfig(**options).enable_pcp_flashmla, False)
-        for value, expected in ((True, True), ("false", False)):
-            options["enable_pcp_flashmla"] = value
-            self.assertIs(AscendConfig(**options).enable_pcp_flashmla, expected)
-        options["enable_pcp_flashmla"] = "invalid"
-        with self.assertRaisesRegex(ValidationError, "enable_pcp_flashmla"):
-            AscendConfig(**options)
-
     def test_npu_op_timeout_seconds_requires_at_least_one(self):
         sparse_kv_offload_config = SimpleNamespace(enabled=False)
         self.assertEqual(

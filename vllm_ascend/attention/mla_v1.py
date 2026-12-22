@@ -1269,12 +1269,13 @@ class AscendMLAImpl(MLAAttentionImpl):
         self.ring_mla_mask_size = 512
 
         self.speculative_config = self.vllm_config.speculative_config
-        self.is_draft_model = self.vllm_config.model_config.runner_type == "draft" or backends.model_tag == "eagle_head"
-        draft_config = getattr(self.speculative_config, "draft_model_config", None)
         # V2 can construct the draft under the target config. Preserve the
         # loader's model tag for post-load processing and later weight reloads.
+        self._model_tag = backends.model_tag
+        self.is_draft_model = self.vllm_config.model_config.runner_type == "draft" or self._model_tag == "eagle_head"
+        draft_config = getattr(self.speculative_config, "draft_model_config", None)
         self._is_k3_dspark_draft = (
-            (self.is_draft_model or backends.model_tag == "dspark_head")
+            (self.is_draft_model or self._model_tag == "dspark_head")
             and getattr(self.speculative_config, "method", None) == "dspark"
             and getattr(getattr(draft_config, "hf_config", None), "model_type", None) == "k3_dspark"
         )
@@ -1311,13 +1312,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         self.mlapo_weight_quant_mode = 3
         self._mlapo_uses_native_weights = False
         self.use_quant_flashmla: bool = self._can_use_quant_flashmla()
-        # Select the PCP reader only once the target writer and cache spec
-        # have been checked by the post-load hook, before cache allocation.
-        # A draft can be loaded under the target config before is_draft_layer
-        # is set. The loader tag is already available at construction time.
-        self._pcp_flashmla_requested = getattr(
-            ascend_config, "enable_pcp_flashmla", False
-        ) is True and backends.model_tag not in ("eagle_head", "dspark_head", "dflash_head", "draft_model")
+        # Resolve the PCP backend after loading the writer, before KV allocation.
         self.use_pcp_flashmla = False
         dflash_draft_window = kwargs.get("dflash_draft_window", False)
         self.use_flashmla: bool = self.use_quant_flashmla or self._can_use_flashmla(
@@ -1327,7 +1322,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         if supports_a3_mla(
             self,
             is_a3=get_ascend_device_type() == AscendDeviceType.A3,
-            is_draft=backends.model_tag in ("dspark_head", "dflash_head"),
+            is_draft=self._model_tag in ("dspark_head", "dflash_head"),
             supports_pd_layout=use_component_major_mla_pd_layout,
             dflash_draft_window=dflash_draft_window,
         ):
@@ -1359,21 +1354,17 @@ class AscendMLAImpl(MLAAttentionImpl):
         )
 
     def _can_use_pcp_flashmla(self, cache_spec: MLAAttentionSpec) -> bool:
-        """Admit only the dense BF16 target with the sharded PCP Prolog writer."""
+        """Check the FlashMLA reader once the sharded PCP writer is ready."""
         return (
-            self.is_pcp_decode_sharded
-            and not self.use_dcp
-            and not self.is_draft_model
-            and not getattr(cache_spec, "is_draft", False)
-            and not getattr(cache_spec, "non_causal_multi_token_decode", False)
-            and self._pcp_decode_workspace is not None
-            and self.sliding_window is None
-            and self.vllm_config.kv_transfer_config is None
+            not self.use_dcp
             and isinstance(cache_spec, AscendMLAAttentionSpec)
+            and self._supports_flashmla(MLA_FLASH_SUPPORTED_Q_HEADS, pcp=True)
+            and self._model_tag == "backbone"
+            and self.sliding_window is None
+            and not cache_spec.is_draft
+            and not cache_spec.non_causal_multi_token_decode
             and cache_spec.supports_single_raw_backing
             and not cache_spec.store_on_host
-            and cache_spec.dtype == torch.bfloat16
-            and self._supports_flashmla(MLA_FLASH_SUPPORTED_Q_HEADS, pcp=True)
             and get_flashmla_ops() is not None
         )
 
@@ -1656,8 +1647,7 @@ class AscendMLAImpl(MLAAttentionImpl):
         ):
             self._prepare_prolog_v3_weights()
             self._pcp_decode_workspace = self._get_pcp_decode_workspace()
-            if getattr(self, "_pcp_flashmla_requested", False):
-                self.use_pcp_flashmla = self._can_use_pcp_flashmla(cache_spec)
+            self.use_pcp_flashmla = self._can_use_pcp_flashmla(cache_spec)
             return
         if supports_strided_mla_cache(config, attn_module, cache_spec):
             self._prepare_prolog_v3_weights()

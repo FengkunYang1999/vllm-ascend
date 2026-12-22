@@ -2,7 +2,6 @@ pr: 13
 entries:
   - category: feature
     text: >-
-      On Ascend 950, you can enable experimental FlashMLA prefill and decode for
-      eligible dense MLA target models with request-sharded PCP, DCP size 1 and
-      BF16 KV cache by setting `--additional-config '{"enable_pcp_flashmla":true}'`.
-      The option defaults to false and leaves draft models unchanged.
+      On Ascend 950, eligible dense MLA target models with request-sharded PCP,
+      DCP size 1 and BF16 KV cache now use FlashMLA automatically for prefill
+      and decode. No configuration change is required.

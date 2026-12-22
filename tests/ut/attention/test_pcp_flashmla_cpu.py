@@ -232,12 +232,14 @@ def test_invalid_pcp_inputs_fail_before_metadata_launch(runtime, field, value):
     "case",
     [
         "target",
-        "default",
         "a3",
         "draft",
+        "draft_tag",
         "draft_spec",
         "noncausal",
         "pcp_dcp",
+        "unsharded",
+        "fp16_kv",
         "unsupported_heads",
         "no_ops",
         "no_writer",
@@ -251,7 +253,7 @@ def test_post_load_selects_fused_cache_only_for_eligible_target(case):
 
     spec = Spec(
         head_size=576,
-        dtype=DTYPE,
+        dtype=torch.float16 if case == "fp16_kv" else DTYPE,
         supports_single_raw_backing=True,
         is_draft=case == "draft_spec",
         non_causal_multi_token_decode=case == "noncausal",
@@ -283,12 +285,12 @@ def test_post_load_selects_fused_cache_only_for_eligible_target(case):
         AttentionLayerBase=object,
     )
     impl = SimpleNamespace(
-        _pcp_flashmla_requested=case != "default",
+        _model_tag="dspark_head" if case == "draft_tag" else "backbone",
         use_pcp_flashmla=False,
         use_flashmla=False,
         vllm_config=cfg,
         layer_name="layer",
-        is_pcp_decode_sharded=case != "pcp_dcp",
+        is_pcp_decode_sharded=case != "unsharded",
         use_pcp=True,
         use_dcp=case == "pcp_dcp",
         is_draft_model=case == "draft",
