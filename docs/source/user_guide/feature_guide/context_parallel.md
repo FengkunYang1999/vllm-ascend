@@ -93,6 +93,20 @@ When PCP size is greater than 1, PCP stores embedding and LM Head weights as TP 
 
 With PCP enabled, O-projection weight sharding is on by default for SFA-PCP O-projection and DSA-PCP two-stage O-projection (`wo_a`/`wo_b`). If the weight method or PCP partition does not support sharding, the option is disabled with a warning. Set `enable_pcp_o_proj_weight_sharding` to `false` to disable it. Other attention backends do not use this option. O-projection sharding is incompatible with fine-grained TP for the same modules.
 
+#### Experimental FlashMLA for dense MLA targets on Ascend 950
+
+With sharded PCP decode and DCP size 1, add `--additional-config '{"enable_pcp_flashmla":true}'`
+to opt in. Each PCP rank builds one schedule per compatible attention group
+per step. All layers in that group use it for local prefill and decode queries.
+Each layer still gathers its own KV and writes its own paged cache.
+
+This path requires BF16 KV, a supported PrologV3 projection, 8, 12, 64 or 96
+local query heads, one KV head with 512 latent and 64 rotary dimensions,
+and both `flash_mla_metadata` and `flash_mla` in `cann_ops_transformer`.
+KV transfer, sliding windows and draft layers keep their existing paths.
+Look for `PCP FlashMLA prefill and decode for group` in the startup log to
+confirm selection. The option defaults to `false`.
+
 #### Speculative Decoding
 
 PCP supports MTP with MLA, SFA, and DeepSeek-V4 DSA models, Eagle3 with
