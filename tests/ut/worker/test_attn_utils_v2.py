@@ -13,6 +13,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import MultipleOf
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -56,6 +57,7 @@ from vllm_ascend.attention.dsa_v1 import (
     AscendDSAMetadataBuilder,
     AscendDSASWABackend,
 )
+from vllm_ascend.attention.dsa_v41 import DeepseekV41StateBackend
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention, AscendMLABackend, AscendMLAImpl
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAMetadataBuilder
@@ -4673,8 +4675,11 @@ def _assert_runtime_views_isolated(backing: torch.Tensor, views) -> None:
                 assert torch.count_nonzero(other) == 0
 
 
-def test_create_kv_cache_runtime_views_mamba_and_single_tensor_specs():
-    from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
+@pytest.mark.parametrize("null_hook", [False, True], ids=["missing", "none"])
+def test_create_kv_cache_runtime_views_mamba_and_single_tensor_specs(monkeypatch, null_hook):
+    if null_hook:
+        monkeypatch.setattr(GDNAttentionBackend, "get_runtime_shapes_and_dtypes", None, raising=False)
+    vllm_config = _step5_vllm_config("deepseek_v41")
 
     mamba_spec = MambaSpec(
         block_size=128,
@@ -4708,6 +4713,7 @@ def test_create_kv_cache_runtime_views_mamba_and_single_tensor_specs():
             ("hidden.0", hidden_spec, GDNAttentionBackend),
         ]
     )
+    assert attn_utils._can_use_unified_kv_cache(vllm_config, config, KVCacheLayout.LBNHC, groups)
     caches = attn_utils.create_kv_cache_runtime_views(
         config,
         backing,
@@ -4716,6 +4722,7 @@ def test_create_kv_cache_runtime_views_mamba_and_single_tensor_specs():
         {},
         layout=KVCacheLayout.LBNHC,
     )
+    assert isinstance(caches["mamba.0"], tuple)
     conv, ssm = caches["mamba.0"]
     ring = caches["ring.0"]
     hidden = caches["hidden.0"]
@@ -4733,6 +4740,7 @@ def test_create_kv_cache_runtime_views_mamba_and_single_tensor_specs():
     mla_cfg, mla_backing, mla_groups, _ = _build_runtime_view_fixture(
         [("mla_single.0", mla_single_spec, GDNAttentionBackend)]
     )
+    assert not attn_utils._can_use_unified_kv_cache(vllm_config, mla_cfg, KVCacheLayout.LBNHC, mla_groups)
     with pytest.raises(NotImplementedError, match="does not implement get_runtime_shapes_and_dtypes"):
         attn_utils.create_kv_cache_runtime_views(
             mla_cfg,
@@ -4742,6 +4750,62 @@ def test_create_kv_cache_runtime_views_mamba_and_single_tensor_specs():
             {},
             layout=KVCacheLayout.LBNHC,
         )
+
+
+def test_runtime_views_preserve_backend_layout_and_layer_placement():
+    spec = CircularBufferSpec(block_size=4, num_kv_heads=1, head_size=32, head_size_v=0, dtype=torch.bfloat16)
+    descriptor = KVCacheTensor(size=1280, layers=["state", "ring"], offset=64, layer_stride=640, block_stride=320)
+    config = KVCacheConfig(
+        num_blocks=2,
+        kv_cache_tensors=[descriptor],
+        kv_cache_groups=[KVCacheGroupSpec(descriptor.layers, spec)],
+    )
+    groups = [
+        AttentionGroup(DeepseekV41StateBackend, ["state"], spec, 0),
+        AttentionGroup(GDNAttentionBackend, ["ring"], spec, 0),
+    ]
+    backing = torch.zeros(descriptor.size, dtype=torch.int8)
+    assert attn_utils._can_use_unified_kv_cache(_step5_vllm_config("deepseek_v41"), config, KVCacheLayout.LBNHC, groups)
+    caches = attn_utils.create_kv_cache_runtime_views(config, backing, groups, [4], {"alias": "ring"})
+
+    # The inherited state hook and the upstream view use different axis orders for the same spec.
+    assert isinstance(caches["state"], tuple)
+    (state,) = caches["state"]
+    ring = caches["ring"]
+    assert state.shape == (2, 4, 1, 32)
+    assert isinstance(ring, torch.Tensor) and ring.shape == (2, 1, 4, 32)
+    assert caches["alias"] is ring
+    assert state.data_ptr() - backing.data_ptr() == 64
+    assert ring.data_ptr() - backing.data_ptr() == 704
+    for view in (state, ring):
+        assert view.dtype == spec.dtype
+        assert view.stride(0) * view.element_size() == 320
+    _assert_runtime_views_isolated(backing, (state, ring))
+
+    backing.zero_()
+    ring[1].fill_(1)
+    assert torch.count_nonzero(backing[:1024]) == 0
+    assert torch.all(backing[1024:].view(spec.dtype) == 1)
+    with pytest.raises(ValueError, match="placement for ring exceeds"):
+        attn_utils.create_kv_cache_runtime_views(config, backing[:-1], groups, [4], {})
+
+
+def test_runtime_views_reject_invalid_hooks_without_falling_back(monkeypatch):
+    spec = CircularBufferSpec(block_size=4, num_kv_heads=1, head_size=32, head_size_v=0, dtype=torch.bfloat16)
+    config, backing, groups, _ = _build_runtime_view_fixture([("state", spec, DeepseekV41StateBackend)])
+    vllm_config = _step5_vllm_config("deepseek_v41")
+
+    monkeypatch.setattr(DeepseekV41StateBackend, "get_runtime_shapes_and_dtypes", False)
+    with pytest.raises(TypeError, match="get_runtime_shapes_and_dtypes must be callable"):
+        attn_utils._can_use_unified_kv_cache(vllm_config, config, KVCacheLayout.LBNHC, groups)
+    with pytest.raises(TypeError, match="get_runtime_shapes_and_dtypes must be callable"):
+        attn_utils.create_kv_cache_runtime_views(config, backing, groups, [4], {})
+
+    hook = MagicMock(side_effect=TypeError("invalid state geometry"))
+    monkeypatch.setattr(DeepseekV41StateBackend, "get_runtime_shapes_and_dtypes", hook)
+    assert attn_utils._can_use_unified_kv_cache(vllm_config, config, KVCacheLayout.LBNHC, groups)
+    with pytest.raises(TypeError, match="invalid state geometry"):
+        attn_utils.create_kv_cache_runtime_views(config, backing, groups, [4], {})
 
 
 def test_create_kv_cache_runtime_views_layouts_custom_quant_and_padded_split():
@@ -4794,8 +4858,6 @@ def test_create_kv_cache_runtime_views_layouts_custom_quant_and_padded_split():
 
 def test_create_kv_cache_runtime_views_padded_hybrid_strided_and_contiguous_error():
     """Verify padded hybrid strided views and contiguous-padded errors."""
-    from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
-
     full_spec = FullAttentionSpec(block_size=128, num_kv_heads=2, head_size=64, dtype=torch.float16)
     padded_full_spec = replace(full_spec, page_size_padded=full_spec.page_size_bytes + 128)
     mamba_spec = MambaSpec(block_size=128, shapes=((4, 16),), dtypes=(torch.bfloat16,))
