@@ -1,0 +1,8 @@
+pr: 14
+entries:
+  - category: performance
+    text: >-
+      Users running DeepSeek V4.1 Flash with bounded replay and eight-way prefill context
+      parallelism on Ascend 950 can see lower single-request latency. In eager mode with
+      16K or 128K input tokens and one output token, paired end-to-end latency fell by
+      4.6% to 5.9%.
